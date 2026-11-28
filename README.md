@@ -6,23 +6,22 @@ From the Nodeye console, you can view metrics and container logs, run uptime che
 
 ## Install with Docker
 
-On a Linux Docker host, open **Add server** in the Nodeye console. Copy the enrollment token and save a server name to activate the enrollment. Create a private file, then paste the token into it with a text editor.
+On a Linux Docker host, open **Add server** in the Nodeye console. Copy the enrollment token and save a server name to activate the enrollment. In Bash or Zsh, paste the token at the prompt to set `SERVER_KEY`.
 
 ```sh
-umask 077
-mkdir -p secrets
-touch secrets/enrollment_key
-chmod 700 secrets
-chmod 600 secrets/enrollment_key
+printf 'Enrollment token: '
+read -rs SERVER_KEY
+printf '\n'
+export SERVER_KEY
 ```
 
-Run the published image from the same directory. For Nodeye Cloud, the command uses `https://api.nodeye.app` by default. For a self-hosted server, add `-e NODEYE_AGENT_SERVER_URL=https://monitor.example.org` before the image name and use the origin shown in your console.
+Both examples use `https://api.nodeye.app` by default. For a self-hosted server, use the origin shown in your console. Pass `-e NODEYE_AGENT_SERVER_URL=https://monitor.example.org` before the image name in `docker run`, or add `NODEYE_AGENT_SERVER_URL: https://monitor.example.org` to the Compose `environment`.
+
+### Docker run
 
 ```sh
 docker run -d --name nodeye-agent --restart unless-stopped --network host \
-  -e NODEYE_AGENT_SERVER_KEY_FILE=/run/secrets/enrollment_key \
-  -e NODEYE_AGENT_MONITOR_HOST_NETWORK=true \
-  --mount "type=bind,src=$PWD/secrets/enrollment_key,dst=/run/secrets/enrollment_key,readonly" \
+  -e NODEYE_AGENT_SERVER_KEY="${SERVER_KEY}" \
   -v /var/run/docker.sock:/var/run/docker.sock:ro \
   -v /:/host:ro,rslave \
   -v /proc:/host/proc:ro \
@@ -33,6 +32,36 @@ docker run -d --name nodeye-agent --restart unless-stopped --network host \
 docker logs -f nodeye-agent
 ```
 
+### Docker Compose
+
+Use this `compose.yaml` with the same `SERVER_KEY` from your shell.
+
+```yaml
+services:
+  agent:
+    image: ghcr.io/denbby25/nodeye-agent:latest
+    container_name: nodeye-agent
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      NODEYE_AGENT_SERVER_KEY: ${SERVER_KEY:?Set SERVER_KEY to your enrollment token}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /:/host:ro,rslave
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - nodeye-agent-data:/var/lib/nodeye
+
+volumes:
+  nodeye-agent-data:
+    name: nodeye-agent-data
+```
+
+```sh
+docker compose up -d
+docker compose logs -f agent
+```
+
 Use a numbered image tag such as `1.0.0` to pin the installation to that release. The Docker socket lets the enrolled server manage containers on the host. Use a Nodeye server you trust. Keep the data volume when replacing the container so the agent keeps its history.
 
 ### Basic Docker environment variables
@@ -40,8 +69,8 @@ Use a numbered image tag such as `1.0.0` to pin the installation to that release
 | Variable | Value or default |
 | --- | --- |
 | `NODEYE_AGENT_SERVER_URL` | Your Nodeye server origin. Defaults to `https://api.nodeye.app`. |
-| `NODEYE_AGENT_SERVER_KEY_FILE` | Path to the mounted enrollment token inside the container. |
-| `NODEYE_AGENT_MONITOR_HOST_NETWORK` | Set to `true` with `--network host` to collect host network counters. Defaults to `false` in Docker. |
+| `NODEYE_AGENT_SERVER_KEY` | Required enrollment token from the Nodeye console. |
+| `NODEYE_AGENT_MONITOR_HOST_NETWORK` | Defaults to `true`. Use host networking for host traffic counters. Set to `false` with bridge networking. |
 | `NODEYE_AGENT_RETENTION_DAYS` | Days of local history to retain. Defaults to `30`. |
 | `NODEYE_LOG_LEVEL` | Defaults to `info`. Use `debug` for diagnostics. |
 
@@ -49,11 +78,10 @@ See the [configuration reference](docs/configuration.md) for other settings and 
 
 ## Run locally in Docker
 
-On a Linux Docker host, save a server enrollment in Nodeye. From this checkout, put its token in `secrets/enrollment_key` and its server origin in `.env` as `NODEYE_AGENT_SERVER_URL`. Then start the agent and follow its logs.
+To use a local image, build it from this checkout and replace the GHCR image name in either example with `nodeye-agent:local`.
 
 ```sh
-docker compose up -d --build
-docker compose logs -f agent
+docker build -t nodeye-agent:local .
 ```
 
 ## Uptime monitoring

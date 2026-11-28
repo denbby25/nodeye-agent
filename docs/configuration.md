@@ -6,13 +6,13 @@ On native Linux, copy [agent.example.toml](../agent.example.toml) to `agent.toml
 | --- | --- | --- |
 | `server_url` | `NODEYE_AGENT_SERVER_URL` | Outbound gRPC server origin. Defaults to `https://api.nodeye.app` when omitted. |
 | `server_key` | `NODEYE_AGENT_SERVER_KEY` | Required server-issued secret for agent authentication. |
-| — | `NODEYE_AGENT_SERVER_KEY_FILE` | Read the enrollment key from a file. Accepts one trailing newline. Use this in Compose. |
+| — | `NODEYE_AGENT_SERVER_KEY_FILE` | Read the enrollment key from a file. Accepts one trailing newline. |
 | `allow_insecure_server` | `NODEYE_AGENT_ALLOW_INSECURE_SERVER` | Allow cleartext HTTP for local development. Defaults to `false`. Cloud credentials require HTTPS outside loopback. |
 | `server_ca_file` | `NODEYE_AGENT_SERVER_CA_FILE` | PEM file containing the additional CA used to verify the server. |
 | `docker_socket` | `NODEYE_AGENT_DOCKER_SOCKET` | Docker socket path. Defaults to `/var/run/docker.sock`. |
 | `host_proc` | `NODEYE_AGENT_HOST_PROC` | Host procfs path. Defaults to `/proc` locally and `/host/proc` in Docker. |
 | `host_sys` | `NODEYE_AGENT_HOST_SYS` | Host sysfs path for NIC link speeds. Defaults to `/sys` locally and `/host/sys` in Docker. |
-| `monitor_host_network` | `NODEYE_AGENT_MONITOR_HOST_NETWORK` | Host interface counters and throughput. Interface addresses are always reported. Defaults to `true` on native Linux and `false` in Docker. Enable it when running the container with host networking. |
+| `monitor_host_network` | `NODEYE_AGENT_MONITOR_HOST_NETWORK` | Host interface counters and throughput. Defaults to `true`. Use host networking in Docker to collect host counters. Interface addresses are always reported. |
 | `host_root` | `NODEYE_AGENT_HOST_ROOT` | Agent-visible mount of the host root used for disk discovery. Defaults to `/host` in Docker, with support for the previous `/host/root` bind. Native Linux uses `/` by default. |
 | `storage_paths` | `NODEYE_AGENT_STORAGE_PATHS` | Override automatic disk discovery with agent-visible filesystem paths. The environment form is comma-separated. An empty list disables disk collection. |
 | `database_path` | `NODEYE_AGENT_DATABASE_PATH` | SQLite file. Defaults to `nodeye-agent.sqlite3` locally and `/var/lib/nodeye/agent.sqlite3` in Docker. |
