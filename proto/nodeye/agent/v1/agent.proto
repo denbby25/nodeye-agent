@@ -1,0 +1,517 @@
+syntax = "proto3";
+
+package nodeye.agent.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// Hosted by nodeye-server. The agent initiates and maintains the connection.
+service AgentGateway {
+  // Authenticate every session with the server-issued server_key in the
+  // authorization metadata as a Bearer credential.
+  rpc OpenSession(stream AgentFrame) returns (stream ServerFrame);
+}
+
+message AgentFrame {
+  oneof payload {
+    AgentHello hello = 1;
+    Heartbeat heartbeat = 2;
+    MetricBatch metrics = 3;
+    InventorySnapshot inventory = 4;
+    TelemetryGap telemetry_gap = 5;
+    ContainerOperationEvent operation = 6;
+    ContainerLogEvent log = 7;
+    ImageCheckResult image_check = 8;
+    MetricHistoryChunk metric_history = 9;
+    DockerPruneResult docker_prune_result = 10;
+    UptimeResult uptime_result = 11;
+  }
+}
+
+message ServerFrame {
+  oneof payload {
+    TelemetryAck telemetry_ack = 1;
+    ExecuteContainerOperation execute = 2;
+    WatchContainerOperation watch_operation = 3;
+    OpenContainerLogs open_logs = 4;
+    CloseContainerLogs close_logs = 5;
+    CheckImageUpdate check_image = 6;
+    WatchTelemetry watch_telemetry = 7;
+    ReadMetricHistory read_metric_history = 8;
+    DockerPrune prune_docker = 9;
+    UptimeMonitors uptime_monitors = 10;
+    UptimeAck uptime_ack = 11;
+    ReadDockerPruneResult read_docker_prune_result = 12;
+  }
+}
+
+// Start forwarding samples and provide the installation log time zone. The server
+// can resend this message when the time zone changes.
+message WatchTelemetry {
+  uint32 interval_ms = 1;
+  string time_zone = 2;
+}
+
+// First frame. agent_id identifies a persistent enrollment and must match the
+// authenticated peer. boot_id changes on process restart.
+message AgentHello {
+  string agent_id = 1;
+  string boot_id = 2;
+  string agent_version = 3;
+  uint32 poll_interval_ms = 4;
+  repeated Capability capabilities = 5;
+  optional string uptime_push_url = 6;
+}
+
+enum Capability {
+  CAPABILITY_UNSPECIFIED = 0;
+  CAPABILITY_HOST_METRICS = 1;
+  CAPABILITY_HOST_NETWORK = 2;
+  CAPABILITY_HOST_FILESYSTEMS = 3;
+  CAPABILITY_DOCKER_METRICS = 4;
+  CAPABILITY_CONTAINER_LOGS = 5;
+  CAPABILITY_CONTAINER_LIFECYCLE = 6;
+  CAPABILITY_IMAGE_PULL = 7;
+  CAPABILITY_CONTAINER_RECREATE = 8;
+  CAPABILITY_IMAGE_UPDATE_CHECK = 9;
+  CAPABILITY_METRIC_HISTORY = 10;
+  CAPABILITY_CONTAINER_REMOVE = 11;
+  CAPABILITY_DOCKER_PRUNE = 12;
+  CAPABILITY_UPTIME = 13;
+  CAPABILITY_DOCKER_PRUNE_JOURNAL = 14;
+}
+
+// A complete replacement for this enrollment. Checks run on the agent.
+message UptimeMonitors {
+  repeated UptimeMonitor monitors = 1;
+}
+
+message UptimeMonitor {
+  string id = 1;
+  int32 version = 2;
+  string target = 3;
+  uint32 interval_seconds = 4;
+  string settings_json = 5;
+}
+
+message UptimeResult {
+  uint64 sequence = 1;
+  string id = 2;
+  int32 version = 3;
+  int64 observed_millis = 4;
+  optional uint32 latency_ms = 5;
+  string message = 6;
+  optional uint32 certificate_days = 7;
+  bool pending = 8;
+}
+
+message UptimeAck {
+  uint64 through_sequence = 1;
+}
+
+message ReadMetricHistory {
+  string request_id = 1;
+  int64 start_millis = 2;
+  int64 end_millis = 3;
+  uint32 step_seconds = 4;
+}
+
+message MetricHistoryChunk {
+  string request_id = 1;
+  MetricBatch sample = 2;
+  bool done = 3;
+  bool failed = 4;
+}
+
+message Heartbeat {
+  google.protobuf.Timestamp sent_at = 1;
+}
+
+// ACK only the highest contiguous sequence durably committed for this boot.
+// The server may send its last ACK for each boot upon reconnection.
+message TelemetryAck {
+  string boot_id = 1;
+  uint64 through_sequence = 2;
+}
+
+message TelemetryGap {
+  string boot_id = 1;
+  uint64 first_unavailable_sequence = 2;
+  uint64 last_unavailable_sequence = 3;
+}
+
+// Sequence begins at 1 per process boot. Deduplicate by authenticated agent,
+// boot_id and sequence. Optional values are absent when unavailable.
+message MetricBatch {
+  string boot_id = 1;
+  uint64 sequence = 2;
+  google.protobuf.Timestamp observed_at = 3;
+  HostMetrics host = 4;
+  repeated ContainerMetrics containers = 5;
+  // True if the Docker inventory poll completed (including an empty list).
+  bool docker_inventory_available = 6;
+}
+
+message HostMetrics {
+  // 0-100 across all logical CPUs.
+  optional double cpu_percent = 1;
+  MemoryMetrics memory = 2;
+  // Absent when host network visibility is disabled or unavailable.
+  NetworkMetrics network = 3;
+  repeated FilesystemMetrics filesystems = 4;
+  // Host interface addresses, with the preferred address first.
+  repeated HostAddress addresses = 5;
+  optional uint64 uptime_seconds = 6;
+  LoadAverages load = 7;
+  MemoryMetrics swap = 8;
+  DiskRates root_disk = 9;
+}
+
+message DiskRates {
+  double read_bytes_per_second = 1;
+  double write_bytes_per_second = 2;
+}
+
+message HostAddress {
+  string interface = 1;
+  string address = 2;
+}
+
+message LoadAverages {
+  double one_minute = 1;
+  double five_minutes = 2;
+  double fifteen_minutes = 3;
+}
+
+message MemoryMetrics {
+  uint64 used_bytes = 1;
+  uint64 capacity_bytes = 2;
+}
+
+message FilesystemMetrics {
+  string path = 1;
+  uint64 capacity_bytes = 2;
+  uint64 used_bytes = 3;
+  // Bytes available to an unprivileged writer.
+  uint64 available_bytes = 4;
+}
+
+message NetworkMetrics {
+  repeated InterfaceMetrics interfaces = 1;
+}
+
+message InterfaceMetrics {
+  string name = 1;
+  uint64 received_bytes = 2;
+  uint64 transmitted_bytes = 3;
+  optional double receive_bytes_per_second = 4;
+  optional double transmit_bytes_per_second = 5;
+  // Nominal link speed when reported by the NIC, in decimal bits per second.
+  optional uint64 link_bits_per_second = 6;
+}
+
+message ContainerMetrics {
+  string docker_id = 1;
+  // Docker convention where 100% is one fully utilized logical CPU.
+  optional double cpu_percent = 2;
+  // Working set and the Docker-reported limit.
+  MemoryMetrics memory = 3;
+  NetworkMetrics network = 4;
+  BlockIoMetrics block_io = 5;
+  google.protobuf.Timestamp observed_at = 6;
+  optional string name = 7;
+  // 0-100 across the host’s total CPU capacity.
+  optional double host_cpu_percent = 8;
+}
+
+message BlockIoMetrics {
+  uint64 read_bytes = 1;
+  uint64 write_bytes = 2;
+}
+
+// Complete replacement when delivered. Send on connect and on changes. Empty
+// snapshots are authoritative only after a successful Docker inventory poll.
+message InventorySnapshot {
+  google.protobuf.Timestamp observed_at = 1;
+  repeated ContainerRecord containers = 2;
+  DockerHost docker_host = 3;
+  DockerResources resources = 4;
+}
+
+message DockerResources {
+  DockerResourceList volumes = 1;
+  DockerResourceList images = 2;
+  DockerResourceList networks = 3;
+  DockerUsage images_usage = 4;
+  DockerUsage volumes_usage = 5;
+}
+
+message DockerUsage {
+  uint64 unused = 1;
+  optional uint64 reclaimable_bytes = 2;
+  optional uint64 reclaimable_max_bytes = 3;
+}
+
+message DockerResourceList {
+  repeated DockerResource items = 1;
+  bool limited = 2;
+}
+
+message DockerResource {
+  string id = 1;
+  string name = 2;
+  string driver = 3;
+  string scope = 4;
+  optional uint64 size_bytes = 5;
+  string mountpoint = 6;
+  // Set for images and volumes when container references are known.
+  optional bool unused = 7;
+  repeated string containers = 8;
+  // Address pools reported for Docker networks.
+  repeated DockerNetworkPool pools = 9;
+}
+
+message DockerNetworkPool {
+  string subnet = 1;
+  string gateway = 2;
+}
+
+message DockerPrune {
+  string request_id = 1;
+  bool containers = 2;
+  bool images = 3;
+  bool all_unused_images = 4;
+  bool networks = 5;
+  bool volumes = 6;
+  bool build_cache = 7;
+}
+
+message DockerPruneResult {
+  string request_id = 1;
+  repeated DockerPruneStep steps = 2;
+  string rejection = 3;
+}
+
+// Returns a previously recorded result, if available. This request never starts a prune.
+message ReadDockerPruneResult {
+  string request_id = 1;
+}
+
+message DockerPruneStep {
+  string resource = 1;
+  bool completed = 2;
+  bool removed = 3;
+  uint64 reclaimed_bytes = 4;
+  // Net change in Docker's image disk usage across the prune, when measured.
+  optional uint64 storage_reduction_bytes = 5;
+}
+
+message DockerHost {
+  string name = 1;
+  string operating_system = 2;
+  string engine_version = 3;
+  optional uint32 logical_cpus = 4;
+}
+
+message ContainerRecord {
+  string docker_id = 1;
+  string name = 2;
+  string image_reference = 3;
+  string image_id = 4;
+  ContainerState state = 5;
+  ContainerHealth health = 6;
+  google.protobuf.Timestamp started_at = 7;
+  optional int32 exit_code = 8;
+  repeated PublishedPort ports = 9;
+  optional uint32 restart_count = 10;
+  repeated ContainerAddress addresses = 11;
+}
+
+message ContainerAddress {
+  string network = 1;
+  string ip = 2;
+}
+
+message PublishedPort {
+  string ip = 1;
+  uint32 port = 2;
+  string protocol = 3;
+}
+
+enum ContainerState {
+  CONTAINER_STATE_UNSPECIFIED = 0;
+  CONTAINER_STATE_CREATED = 1;
+  CONTAINER_STATE_RUNNING = 2;
+  CONTAINER_STATE_PAUSED = 3;
+  CONTAINER_STATE_RESTARTING = 4;
+  CONTAINER_STATE_EXITED = 5;
+  CONTAINER_STATE_DEAD = 6;
+  CONTAINER_STATE_REMOVING = 7;
+}
+
+enum ContainerHealth {
+  CONTAINER_HEALTH_UNSPECIFIED = 0;
+  CONTAINER_HEALTH_NONE = 1;
+  CONTAINER_HEALTH_STARTING = 2;
+  CONTAINER_HEALTH_HEALTHY = 3;
+  CONTAINER_HEALTH_UNHEALTHY = 4;
+}
+
+message ExecuteContainerOperation {
+  // Durable idempotency key. Reject reuse with a different request.
+  string operation_id = 1;
+  google.protobuf.Timestamp deadline = 2;
+  // The exact, full Docker ID for lifecycle or update actions.
+  string expected_docker_id = 3;
+  ContainerAction action = 4;
+  // For a standalone pull. Recreate actions use the target's configured image.
+  optional string image_reference = 5;
+  bool automatic = 6;
+}
+
+enum ContainerAction {
+  CONTAINER_ACTION_UNSPECIFIED = 0;
+  CONTAINER_ACTION_START = 1;
+  CONTAINER_ACTION_STOP = 2;
+  CONTAINER_ACTION_RESTART = 3;
+  CONTAINER_ACTION_PULL_IMAGE = 4;
+  // Pull before changing the exact target. A pull alone cannot change the
+  // image used by an existing Docker container.
+  CONTAINER_ACTION_PULL_AND_RECREATE_RUNNING = 5;
+  CONTAINER_ACTION_PULL_AND_RECREATE_STOPPED = 6;
+  CONTAINER_ACTION_REMOVE = 7;
+}
+
+message WatchContainerOperation {
+  string operation_id = 1;
+  uint64 after_sequence = 2;
+}
+
+// Emit zero or more progress or console events followed by a terminal status.
+// Interleave operations by ID and order events by sequence within each ID.
+message ContainerOperationEvent {
+  string operation_id = 1;
+  uint64 sequence = 2;
+  google.protobuf.Timestamp observed_at = 3;
+  oneof event {
+    OperationProgress progress = 4;
+    ConsoleChunk output = 5;
+    OperationResult result = 6;
+  }
+}
+
+message OperationProgress {
+  OperationPhase phase = 1;
+  string message = 2;
+  optional string layer_id = 3;
+  optional uint64 completed_bytes = 4;
+  optional uint64 total_bytes = 5;
+}
+
+enum OperationPhase {
+  OPERATION_PHASE_UNSPECIFIED = 0;
+  OPERATION_PHASE_ACCEPTED = 1;
+  OPERATION_PHASE_CHECKING_TARGET = 2;
+  OPERATION_PHASE_PULLING = 3;
+  OPERATION_PHASE_STOPPING = 4;
+  OPERATION_PHASE_RECREATING = 5;
+  OPERATION_PHASE_STARTING = 6;
+  OPERATION_PHASE_RESTARTING = 7;
+  OPERATION_PHASE_VERIFYING = 8;
+  OPERATION_PHASE_REMOVING = 9;
+}
+
+message OperationResult {
+  OperationOutcome outcome = 1;
+  // Present for a newly created container, including after a partial failure.
+  optional string replacement_docker_id = 2;
+  ContainerRecord observed_container = 3;
+  optional string image_id = 4;
+  DockerError error = 5;
+}
+
+enum OperationOutcome {
+  OPERATION_OUTCOME_UNSPECIFIED = 0;
+  OPERATION_OUTCOME_SUCCEEDED = 1;
+  OPERATION_OUTCOME_REJECTED = 2;
+  OPERATION_OUTCOME_FAILED = 3;
+  OPERATION_OUTCOME_UNKNOWN = 4;
+}
+
+message DockerError {
+  DockerErrorCode code = 1;
+  string message = 2;
+}
+
+enum DockerErrorCode {
+  DOCKER_ERROR_CODE_UNSPECIFIED = 0;
+  DOCKER_ERROR_CODE_TARGET_CHANGED = 1;
+  DOCKER_ERROR_CODE_POLICY_DENIED = 2;
+  DOCKER_ERROR_CODE_DEADLINE_EXCEEDED = 3;
+  DOCKER_ERROR_CODE_DAEMON_UNAVAILABLE = 4;
+  DOCKER_ERROR_CODE_ENGINE_FAILURE = 5;
+  DOCKER_ERROR_CODE_NOT_SUPPORTED = 6;
+  DOCKER_ERROR_CODE_CURSOR_EXPIRED = 7;
+  DOCKER_ERROR_CODE_OPERATION_CONFLICT = 8;
+}
+
+message CheckImageUpdate {
+  string request_id = 1;
+  string expected_docker_id = 2;
+  google.protobuf.Timestamp deadline = 3;
+}
+
+message ImageCheckResult {
+  string request_id = 1;
+  string docker_id = 2;
+  string image_reference = 3;
+  // Compare the digest recorded for this repository with the registry tag digest.
+  optional string current_digest = 4;
+  optional string registry_digest = 5;
+  optional bool update_available = 6;
+  DockerError error = 7;
+}
+
+message OpenContainerLogs {
+  string stream_id = 1;
+  string expected_docker_id = 2;
+  // Used for a new stream. The agent enforces a bounded tail and chunk size.
+  uint32 tail_lines = 3;
+  bool follow = 4;
+  optional bytes resume_after = 5;
+}
+
+message CloseContainerLogs {
+  string stream_id = 1;
+}
+
+message ContainerLogEvent {
+  string stream_id = 1;
+  oneof event {
+    ContainerLogChunk chunk = 2;
+    LogStreamEnd end = 3;
+  }
+}
+
+message ContainerLogChunk {
+  google.protobuf.Timestamp observed_at = 1;
+  ConsoleChunk output = 2;
+  bytes resume_cursor = 3;
+}
+
+message LogStreamEnd {
+  DockerError error = 1;
+}
+
+message ConsoleChunk {
+  ConsoleChannel channel = 1;
+  bytes data = 2;
+}
+
+enum ConsoleChannel {
+  CONSOLE_CHANNEL_UNSPECIFIED = 0;
+  CONSOLE_CHANNEL_STDOUT = 1;
+  CONSOLE_CHANNEL_STDERR = 2;
+  CONSOLE_CHANNEL_DOCKER = 3;
+  // Docker combines stdout and stderr for TTY containers.
+  CONSOLE_CHANNEL_COMBINED = 4;
+}

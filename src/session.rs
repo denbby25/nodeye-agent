@@ -1,0 +1,509 @@
+mod telemetry;
+
+pub(crate) use telemetry::Telemetry;
+use telemetry::observed_millis;
+
+use std::{
+    collections::BTreeMap,
+    error::Error,
+    fmt, io,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+
+use nodeye_agent::protocol::{
+    self as wire, AgentFrame, AgentHello, Capability, Heartbeat, MetricBatch, agent_frame::Payload,
+    agent_gateway_client::AgentGatewayClient, server_frame,
+};
+use prost::Message;
+use prost_types::Timestamp;
+use tokio::{sync::mpsc, time};
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::{
+    Request, Status, Streaming,
+    metadata::{Ascii, MetadataMap, MetadataValue},
+    transport::Endpoint,
+};
+use uuid::Uuid;
+
+use crate::{config::Config, remote_docker::RemoteDocker, repository::Repository, uptime::Uptime};
+
+pub async fn run(
+    config: &Config,
+    repository: &Repository,
+    telemetry: &Telemetry,
+    endpoint: Endpoint,
+    authorization: MetadataValue<Ascii>,
+    enrollment: String,
+) {
+    let remote = Arc::new(RemoteDocker::new(
+        config,
+        repository.clone(),
+        telemetry.inventory_changed.clone(),
+    ));
+    let uptime = Uptime::start(config);
+    let uptime_push_url = uptime.listen(config).await;
+    let mut capabilities = vec![
+        Capability::HostMetrics,
+        Capability::HostFilesystems,
+        Capability::DockerMetrics,
+        Capability::ContainerLogs,
+        Capability::ContainerLifecycle,
+        Capability::ContainerRecreate,
+        Capability::ContainerRemove,
+        Capability::MetricHistory,
+        Capability::DockerPrune,
+        Capability::DockerPruneJournal,
+        Capability::ImageUpdateCheck,
+        Capability::Uptime,
+    ];
+    if config.monitor_host_network {
+        capabilities.push(Capability::HostNetwork);
+    }
+    let hello = AgentHello {
+        agent_id: enrollment,
+        boot_id: telemetry.boot.clone(),
+        agent_version: env!("CARGO_PKG_VERSION").into(),
+        poll_interval_ms: 1_000,
+        capabilities: capabilities.into_iter().map(|item| item as i32).collect(),
+        uptime_push_url,
+    };
+    let mut backoff = 1;
+    loop {
+        let start = time::Instant::now();
+        let outcome = connect(
+            &endpoint,
+            &authorization,
+            &hello,
+            telemetry,
+            repository,
+            &remote,
+            &uptime,
+        )
+        .await;
+        if outcome
+            .as_ref()
+            .is_err_and(|error| error.status.code() == tonic::Code::Unauthenticated)
+        {
+            uptime.revoke();
+        }
+        if start.elapsed() >= Duration::from_secs(30) {
+            backoff = 1;
+        }
+        match outcome {
+            Ok(()) => log::info!("Server connection closed; retrying in {backoff}s"),
+            Err(error) => log::warn!("Server connection failed ({error}); retrying in {backoff}s"),
+        }
+        let jitter = u64::from(Uuid::new_v4().as_bytes()[0]) * 4;
+        time::sleep(Duration::from_millis(backoff * 1000 + jitter)).await;
+        backoff = (backoff * 2).min(30);
+    }
+}
+
+struct SessionFailure {
+    stage: &'static str,
+    status: Status,
+    cloudflare_ray: Option<String>,
+    challenged: bool,
+}
+
+impl fmt::Display for SessionFailure {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "{}: {:?}", self.stage, self.status.code())?;
+        if let Some(ray) = &self.cloudflare_ray {
+            write!(out, ", Cloudflare Ray {ray}")?;
+        }
+        if self.challenged {
+            write!(out, ", Cloudflare challenge")?;
+        }
+        let mut io_kind = None;
+        let mut source = self.status.source();
+        while let Some(cause) = source {
+            source = cause.source();
+            if let Some(error) = cause.downcast_ref::<h2::Error>()
+                && let Some(reason) = error.reason()
+            {
+                write!(out, ", HTTP/2 error {reason:?}")?;
+                if error.is_remote() {
+                    if error.is_reset() {
+                        return write!(out, " (peer reset the stream)");
+                    }
+                    if error.is_go_away() {
+                        return write!(out, " (peer sent GOAWAY)");
+                    }
+                }
+                return Ok(());
+            }
+            if cause.is::<rustls::Error>() {
+                return write!(out, ", TLS handshake failed");
+            }
+            if let Some(error) = cause.downcast_ref::<io::Error>() {
+                if error
+                    .get_ref()
+                    .is_some_and(|inner| inner.is::<rustls::Error>())
+                {
+                    return write!(out, ", TLS handshake failed");
+                }
+                io_kind = Some(error.kind());
+            }
+        }
+        if let Some(kind) = io_kind {
+            return write!(out, ", I/O error {kind:?}");
+        }
+        // A proxy may return plain HTTP without a gRPC status. Keep only the status code.
+        let message = self.status.message();
+        if let Some(code) = message
+            .strip_prefix("grpc-status header missing, mapped from HTTP status code ")
+            .and_then(http_status)
+        {
+            return write!(out, ", HTTP {code} without gRPC status");
+        }
+        if message.starts_with("protocol error: missing grpc-status trailer") {
+            return write!(out, ", missing grpc-status trailer");
+        }
+        if message.starts_with("protocol error: received message with invalid compression flag:") {
+            write!(out, ", response body is not valid gRPC")?;
+            if let Some(code) = message
+                .split_once("while receiving response with status: ")
+                .and_then(|(_, status)| status.split_whitespace().next())
+                .and_then(http_status)
+            {
+                write!(out, " (HTTP {code})")?;
+            }
+            return Ok(());
+        }
+        if message == "Unexpected EOF decoding stream." {
+            return write!(out, ", incomplete gRPC response frame");
+        }
+        if message.starts_with("h2 protocol error:") {
+            return write!(out, ", HTTP/2 protocol error");
+        }
+        if message == "missing peer address" {
+            return write!(out, ", API could not identify the connection peer");
+        }
+        Ok(())
+    }
+}
+
+fn http_status(code: &str) -> Option<u16> {
+    let number = code.parse::<u16>().ok()?;
+    (code.len() == 3 && (100..=599).contains(&number)).then_some(number)
+}
+
+fn cloudflare_ray(metadata: &MetadataMap) -> Option<String> {
+    let ray = metadata.get("cf-ray")?.to_str().ok()?;
+    let (id, datacenter) = ray.split_once('-').unwrap_or((ray, ""));
+    (id.len() == 16
+        && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && (datacenter.is_empty()
+            || datacenter.len() == 3 && datacenter.bytes().all(|byte| byte.is_ascii_uppercase())))
+    .then(|| ray.to_owned())
+}
+
+async fn connect(
+    endpoint: &Endpoint,
+    authorization: &MetadataValue<Ascii>,
+    hello: &AgentHello,
+    telemetry: &Telemetry,
+    repository: &Repository,
+    remote: &Arc<RemoteDocker>,
+    uptime: &Uptime,
+) -> Result<(), SessionFailure> {
+    let channel = endpoint.connect().await.map_err(|error| {
+        let mut status = Status::unavailable("cannot reach server");
+        status.set_source(Arc::new(error));
+        SessionFailure {
+            stage: "connect",
+            status,
+            cloudflare_ray: None,
+            challenged: false,
+        }
+    })?;
+    let mut client = AgentGatewayClient::new(channel).max_encoding_message_size(512 * 1024);
+    let (sender, receiver) = mpsc::channel(64);
+    let open_failed = |status| SessionFailure {
+        stage: "OpenSession",
+        status,
+        cloudflare_ray: None,
+        challenged: false,
+    };
+    queue(&sender, Payload::Hello(hello.clone())).map_err(open_failed)?;
+    let mut request = Request::new(ReceiverStream::new(receiver));
+    request
+        .metadata_mut()
+        .insert("authorization", authorization.clone());
+    let response = time::timeout(Duration::from_secs(10), client.open_session(request))
+        .await
+        .map_err(|_| open_failed(Status::deadline_exceeded("session setup timeout")))?
+        .map_err(open_failed)?;
+    let cloudflare_ray = cloudflare_ray(response.metadata());
+    let challenged =
+        response.metadata().get("cf-mitigated") == Some(&MetadataValue::from_static("challenge"));
+    let result = drive(
+        response.into_inner(),
+        telemetry,
+        &sender,
+        repository,
+        remote,
+        uptime,
+    )
+    .await;
+    remote.close_all_logs();
+    result.map_err(|status| SessionFailure {
+        stage: "session stream",
+        status,
+        cloudflare_ray,
+        challenged,
+    })
+}
+
+async fn drive(
+    mut inbound: Streaming<wire::ServerFrame>,
+    telemetry: &Telemetry,
+    sender: &mpsc::Sender<AgentFrame>,
+    repository: &Repository,
+    remote: &Arc<RemoteDocker>,
+    uptime: &Uptime,
+) -> Result<(), Status> {
+    let mut latest = telemetry.updated.subscribe();
+    let mut heartbeat = time::interval(Duration::from_secs(1));
+    heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut requested = false;
+    let mut cursor_received = false;
+    let mut sent = 0;
+    let mut acked = 0;
+    let mut inventory = 0;
+    let mut history = tokio::task::JoinSet::new();
+    let mut operation_watches = tokio::task::JoinSet::new();
+    let mut image_checks = tokio::task::JoinSet::new();
+    let mut uptime_sent = 0;
+    let mut uptime_synced = false;
+    loop {
+        tokio::select! {
+            frame = inbound.message() => {
+                let Some(frame) = frame? else { return Ok(()) };
+                // Protobuf decodes an unknown oneof variant as an absent payload.
+                match frame.payload {
+                    Some(server_frame::Payload::WatchTelemetry(watch)) if watch.interval_ms == 1_000 => {
+                        if let Some(zone) = &telemetry.log_zone
+                            && !watch.time_zone.is_empty()
+                        {
+                            let current = *zone.borrow();
+                            match watch.time_zone.parse() {
+                                Ok(value) if current != value => {
+                                    zone.send_replace(value);
+                                    log::debug!("Applied server log time zone {value}");
+                                }
+                                Ok(_) => {}
+                                Err(_) => log::warn!("Server sent an invalid log time zone"),
+                            }
+                        }
+                        if !requested {
+                            log::info!("Connected to server");
+                            requested = true;
+                        }
+                    }
+                    Some(server_frame::Payload::TelemetryAck(ack)) if ack.boot_id == telemetry.boot => {
+                        if !cursor_received { sent = ack.through_sequence; }
+                        if ack.through_sequence > sent { return Err(Status::invalid_argument("invalid server cursor")); }
+                        acked = acked.max(ack.through_sequence);
+                        cursor_received = true;
+                    }
+                    Some(server_frame::Payload::OpenLogs(request)) => remote.open_logs(request, sender),
+                    Some(server_frame::Payload::CloseLogs(request)) => remote.close_logs(&request.stream_id),
+                    Some(server_frame::Payload::CheckImage(request)) if image_checks.len() < 8 => {
+                        let remote = remote.clone();
+                        let sender = sender.clone();
+                        image_checks.spawn(async move {
+                            let result = remote.check_image(request).await;
+                            let _ = time::timeout(Duration::from_secs(2), sender.send(AgentFrame {
+                                payload: Some(Payload::ImageCheck(result)),
+                            })).await;
+                        });
+                    }
+                    Some(server_frame::Payload::Execute(request)) => remote.execute(request, sender),
+                    Some(server_frame::Payload::PruneDocker(request)) => remote.prune(request, sender).await,
+                    Some(server_frame::Payload::ReadDockerPruneResult(request)) => {
+                        remote.report_prune_result(&request.request_id, sender).await;
+                    }
+                    Some(server_frame::Payload::WatchOperation(request)) => {
+                        if Uuid::parse_str(&request.operation_id).is_ok() {
+                            while operation_watches.try_join_next().is_some() {}
+                            if operation_watches.len() >= 32 {
+                                return Err(Status::resource_exhausted("too many operation watches"));
+                            }
+                            operation_watches.spawn(remote.clone().watch_operation(request.operation_id, sender.clone()));
+                        }
+                    }
+                    Some(server_frame::Payload::UptimeMonitors(value)) => {
+                        uptime.replace(value.monitors);
+                        uptime_synced = true;
+                    }
+                    Some(server_frame::Payload::UptimeAck(value)) if value.through_sequence <= uptime_sent => {
+                        uptime.acknowledge(value.through_sequence);
+                    }
+                    Some(server_frame::Payload::ReadMetricHistory(request)) => {
+                        while history.try_join_next().is_some() {}
+                        if history.is_empty() {
+                            let tail = telemetry.history_tail(&request);
+                            history.spawn(send_history(repository.clone(), sender.clone(), request, tail));
+                        } else {
+                            log::debug!("Rejected metric history request while another was active");
+                            queue(sender, Payload::MetricHistory(wire::MetricHistoryChunk {
+                                request_id: request.request_id, failed: true, done: true, sample: None,
+                            }))?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ = latest.changed() => {},
+            _ = history.join_next(), if !history.is_empty() => {},
+            _ = operation_watches.join_next(), if !operation_watches.is_empty() => {},
+            _ = image_checks.join_next(), if !image_checks.is_empty() => {},
+            _ = heartbeat.tick() => {
+                queue(sender, Payload::Heartbeat(Heartbeat { sent_at: Some(Timestamp::from(SystemTime::now())) }))?;
+            }
+        }
+        if requested && cursor_received {
+            telemetry.send(sender, &mut sent, acked, &mut inventory)?;
+            if uptime_synced {
+                uptime.forward(sender, &mut uptime_sent);
+            }
+        }
+    }
+}
+
+async fn send_history(
+    repository: Repository,
+    sender: mpsc::Sender<AgentFrame>,
+    request: wire::ReadMetricHistory,
+    mut samples: BTreeMap<i64, MetricBatch>,
+) {
+    let id = request.request_id;
+    let step = i64::from(request.step_seconds) * 1_000;
+    let bounds = request.end_millis.checked_sub(request.start_millis);
+    let valid = Uuid::parse_str(&id).is_ok()
+        && request.start_millis > 0
+        && step >= 30_000
+        && bounds.is_some_and(|span| span > 0 && span <= 30 * 86_400_000 && span <= step * 120);
+    let complete = valid
+        && time::timeout(Duration::from_secs(4), async {
+            let rows = repository
+                .history(request.start_millis, request.end_millis, step)
+                .await
+                .ok()?;
+            for row in rows {
+                let sample = MetricBatch::decode(row.as_slice()).ok()?;
+                let slot = (observed_millis(&sample)? - request.start_millis) / step;
+                samples.entry(slot).or_insert(sample);
+            }
+            for sample in samples.into_values() {
+                let chunk = wire::MetricHistoryChunk {
+                    request_id: id.clone(),
+                    sample: Some(sample),
+                    done: false,
+                    failed: false,
+                };
+                if chunk.encoded_len() > 512 * 1024 - 16 {
+                    return None;
+                }
+                sender
+                    .send(AgentFrame {
+                        payload: Some(Payload::MetricHistory(chunk)),
+                    })
+                    .await
+                    .ok()?;
+            }
+            Some(())
+        })
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+    if !valid {
+        log::debug!("Rejected invalid metric history request");
+    } else if complete {
+        log::debug!("Metric history request {id} completed");
+    } else {
+        log::warn!("Metric history request {id} failed or timed out");
+    }
+    let _ = time::timeout(
+        Duration::from_secs(1),
+        sender.send(AgentFrame {
+            payload: Some(Payload::MetricHistory(wire::MetricHistoryChunk {
+                request_id: id,
+                sample: None,
+                done: true,
+                failed: !complete,
+            })),
+        }),
+    )
+    .await;
+}
+
+fn queue(sender: &mpsc::Sender<AgentFrame>, payload: Payload) -> Result<(), Status> {
+    sender
+        .try_send(AgentFrame {
+            payload: Some(payload),
+        })
+        .map_err(|_| Status::resource_exhausted("outbound queue is full"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_the_http_status_and_hides_unrecognized_server_messages() {
+        let failure = |message| SessionFailure {
+            stage: "OpenSession",
+            status: Status::internal(message),
+            cloudflare_ray: None,
+            challenged: false,
+        };
+        assert_eq!(
+            failure("grpc-status header missing, mapped from HTTP status code 400").to_string(),
+            "OpenSession: Internal, HTTP 400 without gRPC status"
+        );
+        assert_eq!(
+            failure("protocol error: received message with invalid compression flag: 60 (valid flags are 0 and 1) while receiving response with status: 400 Bad Request").to_string(),
+            "OpenSession: Internal, response body is not valid gRPC (HTTP 400)"
+        );
+        assert_eq!(
+            failure("unexpected response containing private data").to_string(),
+            "OpenSession: Internal"
+        );
+    }
+
+    #[test]
+    fn reports_the_http2_failure_reason_without_logging_the_source_text() {
+        let mut status = Status::internal("unexpected response containing private data");
+        status.set_source(Arc::new(h2::Error::from(h2::Reason::INTERNAL_ERROR)));
+        let failure = SessionFailure {
+            stage: "session stream",
+            status,
+            cloudflare_ray: None,
+            challenged: false,
+        };
+        assert_eq!(
+            failure.to_string(),
+            "session stream: Internal, HTTP/2 error INTERNAL_ERROR"
+        );
+    }
+
+    #[test]
+    fn accepts_only_ray_ids_with_a_safe_format() {
+        let mut metadata = MetadataMap::new();
+        metadata.insert("cf-ray", MetadataValue::from_static("abcdef0123456789-MNL"));
+        assert_eq!(
+            cloudflare_ray(&metadata).as_deref(),
+            Some("abcdef0123456789-MNL")
+        );
+        metadata.insert(
+            "cf-ray",
+            MetadataValue::from_static("arbitrary response metadata"),
+        );
+        assert_eq!(cloudflare_ray(&metadata), None);
+    }
+}

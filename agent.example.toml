@@ -1,0 +1,18 @@
+server_url = "https://api.nodeye.app"
+# Set NODEYE_AGENT_SERVER_KEY_FILE to a private token file, or use NODEYE_AGENT_SERVER_KEY.
+# server_key = ""
+# server_ca_file = "/etc/nodeye/ca.pem"
+# allow_insecure_server = false
+docker_socket = "/var/run/docker.sock"
+host_proc = "/proc"
+host_sys = "/sys"
+monitor_host_network = true
+# Omit storage_paths to discover the root and local disk mounts automatically.
+# storage_paths = ["/", "/mnt/data"]
+database_path = "nodeye-agent.sqlite3"
+retention_days = 30
+docker_concurrency = 16
+poll_timeout_ms = 850
+# Enable only when running Push monitors on this agent.
+# uptime_push_bind = "127.0.0.1:4110"
+# uptime_push_url = "http://127.0.0.1:4110"

@@ -1,0 +1,36 @@
+# Agent operation
+
+The agent polls its Linux host and local Docker Engine once per second. It buffers one-second samples in memory and commits them to SQLite once per minute in a single transaction. SQLite retains the raw samples for 30 days by default. Host and Docker sampling continue without a Nodeye server. The optional uptime push listener is disabled by default.
+
+## gRPC contract
+
+The agent dials `nodeye.agent.v1.AgentGateway/OpenSession` on the server with the enrollment token as Bearer metadata. The UUID prefix identifies the enrollment. The server sends `WatchTelemetry` after validating the agent hello. The agent sends one-second samples, one-second heartbeats, and inventory on connection and when it changes.
+
+The server acknowledges the highest contiguous sequence after committing it. A reconnect replays up to 120 samples from the same process boot. Older unavailable sequences are reported as a gap. The agent continues to collect its own SQLite metrics if the server is unreachable.
+
+Docker log tail and follow streams use the same connection, are bounded, and are scoped by exact container ID. The agent journals Docker container operations in SQLite and reports an unknown outcome when an interrupted operation cannot be confirmed.
+
+Docker prune requests also use a local SQLite journal. An agent that reconnects can return a previously recorded result by request ID. A result lookup only reads the journal. Prune journal entries expire after seven days.
+
+Agent diagnostics use the time zone from the server's **Settings → General**. The agent starts in UTC and retains the last received time zone while reconnecting. Set `TZ` to an IANA name such as `Asia/Manila` to override the server time zone for this agent. Logs go to stderr and default to `INFO`, including Docker operations and telemetry gaps. Set `NODEYE_LOG_LEVEL=debug` in the agent environment for metric history, image checks, and Docker log-stream diagnostics. Use `docker compose logs -f agent` to follow the service.
+
+Connection retries identify whether the failure happened during connect, `OpenSession`, or streaming. The log includes the gRPC status and, when available, the HTTP status or HTTP/2 error. Cloudflare Ray IDs and challenge indicators from response headers can help match a failure to a gateway event.
+
+## Uptime monitoring
+
+Choose an agent for each monitor in the server console. HTTP, DNS, and other checks use that agent's network and DNS. An agent keeps running its latest assignments during a connection interruption and can replay up to 512 results from the current process after reconnecting. Monitor results and alerts are stored in the server's SQLite files.
+
+Monitor groups summarize active checks on the same agent. A group reports Down when any active member is down, Pending while member results are incomplete, and Up when all active members are up.
+
+- HTTP(S) checks support accepted status codes, same-origin redirects, headers and body, TLS expiry alerts, keyword matching, and JSONPath comparisons. WebSocket checks perform an upgrade. DNS checks can use the system resolver or a specified IP and compare a record value.
+- Network and service checks include TCP, ICMP, NTP, SMTP, MQTT, RabbitMQ, RADIUS, SNMP, SIP OPTIONS, Steam, and GameDig. Kafka monitors produce a message to an existing partition on a plaintext broker. PostgreSQL, MySQL/MariaDB, Redis, MongoDB, and SQL Server use their native protocols.
+- SFTP uses OpenSSH with the agent user's configured key and known-hosts file. System service, PM2, and Tailscale checks require their respective local tools and runtimes. gRPC keyword checks require `grpcurl` on the agent and server reflection on the gRPC target. Browser monitors use a sandboxed Chromium executable named `chromium` on the agent. Oracle monitors use `sqlplus` with an `oracle://username:password@host:1521/service` target. GameDig uses the [Rust GameDig game IDs](https://github.com/gamedig/rust-gamedig/blob/main/GAMES.md).
+- For Push monitors, set `uptime_push_bind` on the agent to a private listen address. Set `uptime_push_url` to the origin that push senders can reach if it differs from the listen address or the listener binds to an unspecified IP. Copy the token-bearing URL from the monitor details. A GET or POST reports success by default. Use `?status=down` to report a failure. The check fails when a healthy push does not arrive within its interval. Keep the URL private.
+
+## Sampling
+
+Linux procfs supplies host CPU, memory, swap, uptime, and load averages. The agent reads interface IP addresses and network counters when host networking is enabled. Storage uses filesystem block counts for the host root and mounted local disks, or for explicitly configured paths. Docker inventory and stats come from the Docker Unix socket. Docker CPU telemetry includes both the Engine convention of 100% per logical core and the share of total host CPU capacity used by the server console. Working-set memory excludes reclaimable file cache where the Engine reports it. Rates use the elapsed time between usable observations, with no rate for the first reading or after a counter reset. Container metric absence and unavailable inventory are represented independently.
+
+If a poll overruns its budget, the agent stores available readings and omits the rest. Missed cycles are skipped to avoid overlapping polls. Each minute’s transaction writes the buffered samples and prunes expired samples. Startup also prunes expired samples. A graceful shutdown flushes a partial minute. After a failed transaction the next flush retries the buffered samples, up to 120 samples in memory. Once that buffer fills, the oldest samples are dropped. An abrupt exit can lose samples still in memory. The `metric_batches.batch` column holds serialized `MetricBatch` messages.
+
+The agent lists containers directly from Docker each second, including assigned IPv4 and IPv6 addresses by network. Docker events and Nodeye actions schedule fresh image, volume, and network reads and a disk usage scan. Network inventory includes Docker-reported subnets and gateways. Periodic reads recover from missed events. The agent keeps the current inventory in memory for its live connection.

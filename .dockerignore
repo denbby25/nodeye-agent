@@ -1,0 +1,17 @@
+# Only the inputs consumed by the Dockerfile belong in the build context.
+**
+!Dockerfile
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!src/*.rs
+!src/session/*.rs
+!src/uptime/*.rs
+!src/uptime/checks/*.rs
+!proto/nodeye/agent/v1/*.proto
+!migrations/*.sql
+!docker/agent.toml
+!LICENSE-MIT
+!LICENSE-APACHE
+**/.*/**
+**/secrets/**

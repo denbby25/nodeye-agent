@@ -1,0 +1,6 @@
+server_url = "https://api.nodeye.app"
+host_proc = "/host/proc"
+host_sys = "/host/sys"
+monitor_host_network = false
+host_root = "/host"
+database_path = "/var/lib/nodeye/agent.sqlite3"

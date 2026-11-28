@@ -1,0 +1,24 @@
+services:
+  agent:
+    build: .
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      NODEYE_AGENT_SERVER_URL: ${NODEYE_AGENT_SERVER_URL:?Set the server origin in .env}
+      NODEYE_AGENT_SERVER_KEY_FILE: /run/secrets/enrollment_key
+      NODEYE_AGENT_MONITOR_HOST_NETWORK: "true"
+    secrets:
+      - enrollment_key
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /:/host:ro,rslave
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - agent-data:/var/lib/nodeye
+
+secrets:
+  enrollment_key:
+    file: ./secrets/enrollment_key
+
+volumes:
+  agent-data:
