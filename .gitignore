@@ -3,6 +3,9 @@
 *
 !/.gitignore
 !/.dockerignore
+!/.github/
+!/.github/workflows/
+!/.github/workflows/container.yml
 !/Cargo.toml
 !/Cargo.lock
 !/rust-toolchain.toml
