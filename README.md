@@ -6,14 +6,7 @@ From the Nodeye console, you can view metrics and container logs, run uptime che
 
 ## Install with Docker
 
-On a Linux Docker host, open **Add server** in the Nodeye console. Copy the enrollment token and save a server name to activate the enrollment. In Bash or Zsh, paste the token at the prompt to set `SERVER_KEY`.
-
-```sh
-printf 'Enrollment token: '
-read -rs SERVER_KEY
-printf '\n'
-export SERVER_KEY
-```
+On a Linux Docker host, replace `YOUR_TOKEN_HERE` in the `docker run` command or `compose.yaml` with your Nodeye enrollment token.
 
 Both examples use `https://api.nodeye.app` by default. For a self-hosted server, use the origin shown in your console. Pass `-e NODEYE_AGENT_SERVER_URL=https://monitor.example.org` before the image name in `docker run`, or add `NODEYE_AGENT_SERVER_URL: https://monitor.example.org` to the Compose `environment`.
 
@@ -21,7 +14,7 @@ Both examples use `https://api.nodeye.app` by default. For a self-hosted server,
 
 ```sh
 docker run -d --name nodeye-agent --restart unless-stopped --network host \
-  -e NODEYE_AGENT_SERVER_KEY="${SERVER_KEY}" \
+  -e NODEYE_AGENT_SERVER_KEY=YOUR_TOKEN_HERE \
   -v /var/run/docker.sock:/var/run/docker.sock:ro \
   -v /:/host:ro,rslave \
   -v /proc:/host/proc:ro \
@@ -34,7 +27,7 @@ docker logs -f nodeye-agent
 
 ### Docker Compose
 
-Use this `compose.yaml` with the same `SERVER_KEY` from your shell.
+Save this as `compose.yaml`.
 
 ```yaml
 services:
@@ -44,7 +37,7 @@ services:
     restart: unless-stopped
     network_mode: host
     environment:
-      NODEYE_AGENT_SERVER_KEY: ${SERVER_KEY:?Set SERVER_KEY to your enrollment token}
+      NODEYE_AGENT_SERVER_KEY: YOUR_TOKEN_HERE
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - /:/host:ro,rslave
