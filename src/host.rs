@@ -118,7 +118,7 @@ impl HostSampler {
     }
 }
 
-fn read_cpu(proc: &Path) -> Option<(u64, u64)> {
+pub(crate) fn read_cpu(proc: &Path) -> Option<(u64, u64)> {
     let content = fs::read_to_string(proc.join("stat")).ok()?;
     let counters = content
         .lines()

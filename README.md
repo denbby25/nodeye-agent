@@ -75,6 +75,10 @@ To use a local image, build it from this checkout and replace the GHCR image nam
 docker build -t nodeye-agent:local .
 ```
 
+## Host processes
+
+When the console requests the Processes tab, the agent reads the configured host proc filesystem. The list includes PID, Linux process name, CPU share of total host capacity, resident memory, and command line. The agent samples on demand at one-second cadence and reads command lines only for the requested page. Command lines can be unavailable or truncated.
+
 ## Uptime monitoring
 
 Assign checks to this agent from the Nodeye console. Targets are reached from the agent’s network. See [supported checks and their runtime requirements](docs/operation.md#uptime-monitoring).
