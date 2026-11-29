@@ -55,8 +55,6 @@ docker compose up -d
 docker compose logs -f agent
 ```
 
-Use a numbered image tag such as `1.0.0` to pin the installation to that release. The Docker socket lets the enrolled server manage containers on the host. Use a Nodeye server you trust. Keep the data volume when replacing the container so the agent keeps its history.
-
 ### Basic Docker environment variables
 
 | Variable                            | Value or default                                                                                          |
