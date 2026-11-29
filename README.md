@@ -1,8 +1,8 @@
 # Nodeye Agent
 
-Nodeye Agent is the metrics collector for [Nodeye](https://nodeye.app/). It samples Linux host and Docker container metrics once per second, keeps 30 days of history in local SQLite by default, and connects outbound to Nodeye over gRPC. Sampling continues while the server is offline.
+Nodeye Agent is a lightweight monitoring agent for [Nodeye](https://nodeye.app/) that helps you monitor and manage your Linux servers and Docker containers from a single dashboard.
 
-From the Nodeye console, you can view metrics and container logs, run uptime checks, and manage containers on the enrolled host.
+Track system performance, view container logs, monitor service availability, and manage Docker containers remotely. The agent continuously collects system metrics, even when disconnected from the Nodeye server, so you don't lose visibility into your infrastructure.
 
 ## Install with Docker
 
@@ -59,13 +59,13 @@ Use a numbered image tag such as `1.0.0` to pin the installation to that release
 
 ### Basic Docker environment variables
 
-| Variable | Value or default |
-| --- | --- |
-| `NODEYE_AGENT_SERVER_URL` | Your Nodeye server origin. Defaults to `https://api.nodeye.app`. |
-| `NODEYE_AGENT_SERVER_KEY` | Required enrollment token from the Nodeye console. |
+| Variable                            | Value or default                                                                                          |
+| ----------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `NODEYE_AGENT_SERVER_URL`           | Your Nodeye server origin. Defaults to `https://api.nodeye.app`.                                          |
+| `NODEYE_AGENT_SERVER_KEY`           | Required enrollment token from the Nodeye console.                                                        |
 | `NODEYE_AGENT_MONITOR_HOST_NETWORK` | Defaults to `true`. Use host networking for host traffic counters. Set to `false` with bridge networking. |
-| `NODEYE_AGENT_RETENTION_DAYS` | Days of local history to retain. Defaults to `30`. |
-| `NODEYE_LOG_LEVEL` | Defaults to `info`. Use `debug` for diagnostics. |
+| `NODEYE_AGENT_RETENTION_DAYS`       | Days of local history to retain. Defaults to `30`.                                                        |
+| `NODEYE_LOG_LEVEL`                  | Defaults to `info`. Use `debug` for diagnostics.                                                          |
 
 See the [configuration reference](docs/configuration.md) for other settings and the [installation guide](docs/installation.md) for private CAs, Compose, and native Linux installation.
 
