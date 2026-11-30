@@ -42,7 +42,7 @@ impl Default for Config {
         Self {
             server_url: DEFAULT_SERVER_URL.into(),
             server_key: String::new(),
-            allow_insecure_server: false,
+            allow_insecure_server: true,
             server_ca_file: None,
             _legacy_addr: None,
             _legacy_port: None,
@@ -234,10 +234,7 @@ impl Config {
             );
         }
         if !self.allow_insecure_server {
-            return Err(
-                "HTTP gRPC requires NODEYE_AGENT_ALLOW_INSECURE_SERVER=true for local development"
-                    .into(),
-            );
+            return Err("HTTP gRPC is disabled. Use HTTPS or enable allow_insecure_server.".into());
         }
         Ok(endpoint)
     }
@@ -335,7 +332,6 @@ mod tests {
         let mut config = Config {
             server_url: "http://10.5.0.123:9000".into(),
             server_key: "agent.secret.workspace.signature".into(),
-            allow_insecure_server: true,
             ..Config::default()
         };
         assert!(config.server_endpoint().is_err());
@@ -344,12 +340,24 @@ mod tests {
     }
 
     #[test]
-    fn accepts_an_http_server_with_a_custom_port() {
-        let config: Config =
-            toml::from_str("server_url = \"http://10.5.0.123:9000\"\nallow_insecure_server = true")
+    fn accepts_a_self_hosted_http_server_by_default() {
+        for url in ["http://127.0.0.1:4100", "http://10.5.0.123:9000"] {
+            let config: Config = toml::from_str(&format!("server_url = \"{url}\"")).unwrap();
+            assert_eq!(
+                config.server_endpoint().unwrap().uri().to_string(),
+                format!("{url}/")
+            );
+        }
+    }
+
+    #[test]
+    fn can_require_https_in_agent_configuration() {
+        let mut config: Config =
+            toml::from_str("server_url = \"http://127.0.0.1:4100\"\nallow_insecure_server = false")
                 .unwrap();
-        let endpoint = config.server_endpoint().unwrap();
-        assert_eq!(endpoint.uri(), "http://10.5.0.123:9000/");
+        assert!(config.server_endpoint().is_err());
+        config.server_url = "https://nodeye.example.net".into();
+        assert!(config.server_endpoint().is_ok());
     }
 
     #[test]

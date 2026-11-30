@@ -10,23 +10,23 @@ The supplied Compose service uses the host network, a read-only host filesystem 
 
 ## Start with Compose
 
-On first install, create the local settings and credential files with private permissions.
+On first install, create the enrollment key file with private permissions.
 
 ```sh
 umask 077
 mkdir -p secrets
-touch secrets/enrollment_key .env
+touch secrets/enrollment_key
 chmod 700 secrets
-chmod 600 secrets/enrollment_key .env
+chmod 600 secrets/enrollment_key
 ```
 
-Using your text editor, paste only the enrollment token on the first line of `secrets/enrollment_key`. In `.env`, set the exact origin from the console. For example, a self-hosted installation might use the following setting.
+Using your text editor, paste only the enrollment token on the first line of `secrets/enrollment_key`. The Cloud agent uses its built-in HTTPS origin. For a self-hosted server, set the server URL in `.env`. If the agent uses host networking and the server publishes port 4100 on the same host, use the published loopback address.
 
 ```dotenv
-NODEYE_AGENT_SERVER_URL=https://monitor.example.org
+NODEYE_AGENT_SERVER_URL=http://127.0.0.1:4100
 ```
 
-The Compose service mounts the token as a file. Keep it private when sharing diagnostic output. For a self-hosted server with a private CA, save the public CA certificate as `ca.pem` and add a local `compose.override.yaml` before starting.
+The agent accepts self-hosted HTTP by default. For agent images built with the previous default, add `NODEYE_AGENT_ALLOW_INSECURE_SERVER: "true"` under the agent service's `environment` for HTTP. The Compose service mounts the token as a file. Keep it private when sharing diagnostic output. For a self-hosted server with a private CA, save the public CA certificate as `ca.pem` and add a local `compose.override.yaml` before starting.
 
 ```yaml
 services:
@@ -82,7 +82,7 @@ Verify the connection in the console. For unattended operation, configure your s
 
 | Symptom | What to check |
 | --- | --- |
-| Compose requires a server origin | Place `.env` beside `compose.yaml` and set `NODEYE_AGENT_SERVER_URL`. |
+| Agent cannot find the self-hosted server | Set the agent URL to the published address when using host networking. Compose service names resolve on the shared Compose bridge network. |
 | Key file error or invalid enrollment token | Check the file exists, the agent can read it, and it contains the complete token from the console. |
 | `Unauthenticated` during session setup | Verify the enrollment was saved, is still active, and belongs to the configured server. |
 | TLS or HTTP/2 error | Check the hostname, CA chain, gRPC proxy configuration, and outbound reachability from the agent. |

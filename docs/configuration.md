@@ -7,7 +7,7 @@ On native Linux, copy [agent.example.toml](../agent.example.toml) to `agent.toml
 | `server_url` | `NODEYE_AGENT_SERVER_URL` | Outbound gRPC server origin. Defaults to `https://api.nodeye.app` when omitted. |
 | `server_key` | `NODEYE_AGENT_SERVER_KEY` | Required server-issued secret for agent authentication. |
 | — | `NODEYE_AGENT_SERVER_KEY_FILE` | Read the enrollment key from a file. Accepts one trailing newline. |
-| `allow_insecure_server` | `NODEYE_AGENT_ALLOW_INSECURE_SERVER` | Allow cleartext HTTP for local development. Defaults to `false`. Cloud credentials require HTTPS outside loopback. |
+| `allow_insecure_server` | `NODEYE_AGENT_ALLOW_INSECURE_SERVER` | Allow cleartext HTTP for self-hosted servers. Defaults to `true`. Set `false` to require HTTPS. Cloud credentials require HTTPS outside loopback. |
 | `server_ca_file` | `NODEYE_AGENT_SERVER_CA_FILE` | PEM file containing the additional CA used to verify the server. |
 | `docker_socket` | `NODEYE_AGENT_DOCKER_SOCKET` | Docker socket path. Defaults to `/var/run/docker.sock`. |
 | `host_proc` | `NODEYE_AGENT_HOST_PROC` | Host procfs path. Defaults to `/proc` locally and `/host/proc` in Docker. |
@@ -22,7 +22,7 @@ On native Linux, copy [agent.example.toml](../agent.example.toml) to `agent.toml
 | `uptime_push_bind` | `NODEYE_AGENT_UPTIME_PUSH_BIND` | Optional agent listen address for private push checks. |
 | `uptime_push_url` | `NODEYE_AGENT_UPTIME_PUSH_URL` | Optional HTTP(S) origin the agent advertises for its push listener. |
 
-For a self-hosted server, use the origin shown in the server console. For HTTPS, the agent verifies certificates against public roots and optionally the PEM file set by `NODEYE_AGENT_SERVER_CA_FILE`. For plain HTTP, set `NODEYE_AGENT_ALLOW_INSECURE_SERVER=true`. The console includes this setting in commands generated for an HTTP origin.
+For a self-hosted server, use the origin shown in the server console. For HTTPS, the agent verifies certificates against public roots and optionally the PEM file set by `NODEYE_AGENT_SERVER_CA_FILE`. The agent accepts plain HTTP for self-hosted servers by default. Agent images built with the previous HTTP default require `NODEYE_AGENT_ALLOW_INSECURE_SERVER=true` when using HTTP.
 
 The agent reconnects with backoff if the stream ends. The connected agent can start, stop, restart, recreate, and remove containers through its Docker socket. Removal stops a running container first and uses Docker's existing volume retention behavior. The container needs published ports only when a push listener is enabled and senders need to reach it from outside the container network.
 
@@ -30,6 +30,6 @@ For container overrides, add variables under `services.agent.environment` in a l
 
 ## Host network and disks
 
-The Compose service uses the Linux host network so interface addresses and traffic counters describe the monitored host. For bridge networking, set `network_mode: bridge` and `NODEYE_AGENT_MONITOR_HOST_NETWORK: "false"` in your local override. In that mode the agent reports its container's interface addresses. CPU, memory, uptime and disk readings still come from the host mounts.
+The Compose service uses the Linux host network so interface addresses and traffic counters describe the monitored host. If the server publishes port 4100 on the same host, use `http://127.0.0.1:4100` as the agent URL. To use a Compose service name such as `http://server:4100`, place both services on the same Compose bridge network by removing `network_mode: host` from the agent service. Set `NODEYE_AGENT_MONITOR_HOST_NETWORK: "false"` in bridge mode. The agent then reports its container's interface addresses. CPU, memory, uptime and disk readings still come from the host mounts.
 
 The root bind uses `rslave` propagation so newly mounted local disks can be discovered. To select disks explicitly, use paths visible inside the container, such as `NODEYE_AGENT_STORAGE_PATHS=/host,/host/mnt/data`. On VM-backed Docker, Linux metrics describe the VM. When the host filesystem is shared with the VM using virtiofs, disk discovery prefers that shared filesystem.
