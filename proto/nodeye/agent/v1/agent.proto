@@ -114,6 +114,8 @@ message HostProcess {
   optional double cpu_percent = 3;
   optional uint64 memory_bytes = 4;
   optional string command_line = 5;
+  // Whole seconds elapsed since the process started.
+  optional uint64 uptime_seconds = 6;
 }
 
 // A complete replacement for this enrollment. Checks run on the agent.

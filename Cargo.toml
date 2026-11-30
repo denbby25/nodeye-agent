@@ -1,6 +1,6 @@
 [package]
 name = "nodeye-agent"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 rust-version = "1.100"
 description = "Linux host and Docker monitoring agent for Nodeye"
@@ -37,7 +37,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 rskafka = { version = "0.6", default-features = false }
 rumqttc = { version = "0.25", default-features = false, features = ["use-native-tls"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "param"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_json_path = "0.7"

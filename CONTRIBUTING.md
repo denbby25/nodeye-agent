@@ -16,11 +16,11 @@ The Git and Docker ignore files list public sources and build inputs explicitly.
 
 ## Publishing an image
 
-Update the package version in `Cargo.toml` and refresh `Cargo.lock` if the version changed. Once that commit is on `main`, push a Git tag matching the package version in `vMAJOR.MINOR.PATCH` format. For example, for version `1.0.0` run:
+Update the package version in `Cargo.toml` and refresh `Cargo.lock` if the version changed. Once that commit is on `main`, push a Git tag matching the package version in `vMAJOR.MINOR.PATCH` format. For example, for version `1.0.1` run:
 
 ```sh
-git tag -a v1.0.0 -m 'Nodeye Agent 1.0.0'
-git push origin refs/tags/v1.0.0
+git tag -a v1.0.1 -m 'Nodeye Agent 1.0.1'
+git push origin refs/tags/v1.0.1
 ```
 
-GitHub Actions uses its built-in `GITHUB_TOKEN` to publish `ghcr.io/denbby25/nodeye-agent` for Linux AMD64 and ARM64. Each successful release publishes its numbered tag, such as `1.0.0`, and updates `latest` to the same image. After the first publish, set the package visibility to **Public** in [GitHub package settings](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility) to enable anonymous pulls.
+GitHub Actions uses its built-in `GITHUB_TOKEN` to publish `ghcr.io/denbby25/nodeye-agent` for Linux AMD64 and ARM64. Each successful release publishes its numbered tag, such as `1.0.1`, and updates `latest` to the same image. After the first publish, set the package visibility to **Public** in [GitHub package settings](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility) to enable anonymous pulls.

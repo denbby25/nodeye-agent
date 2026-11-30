@@ -3,6 +3,7 @@ use std::{
     collections::HashMap,
     fs,
     io::{self, Read},
+    num::NonZeroU64,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -99,10 +100,16 @@ impl Processes {
             drop(cache);
             let proc = self.proc.clone();
             let Ok(processes) = task::spawn_blocking(move || {
+                let timing = crate::host::read_uptime(&proc)
+                    .zip(NonZeroU64::new(rustix::param::clock_ticks_per_second()));
                 rows.into_iter()
                     .map(|mut process| {
                         let path = proc.join(process.row.pid.to_string());
                         process.row.command_line = command_line(&path, process.started);
+                        process.row.uptime_seconds =
+                            timing.and_then(|(uptime, ticks_per_second)| {
+                                process_uptime(uptime, process.started, ticks_per_second)
+                            });
                         process.row
                     })
                     .collect()
@@ -194,6 +201,7 @@ fn sample(proc: &Path, first: &Baseline) -> io::Result<Snapshot> {
                     cpu_percent,
                     memory_bytes: resident_bytes(&path),
                     command_line: None,
+                    uptime_seconds: None,
                 },
             })
         })
@@ -272,6 +280,13 @@ fn parse_process_stat(stat: &str) -> Option<ProcessStat> {
     })
 }
 
+fn process_uptime(uptime: Duration, started: u64, ticks_per_second: NonZeroU64) -> Option<u64> {
+    const NANOS_PER_SECOND: u128 = Duration::from_secs(1).as_nanos();
+    let start_nanos = u128::from(started) * NANOS_PER_SECOND / u128::from(ticks_per_second.get());
+    let elapsed = uptime.as_nanos().checked_sub(start_nanos)?;
+    u64::try_from(elapsed / NANOS_PER_SECOND).ok()
+}
+
 fn command_line(path: &Path, started: u64) -> Option<String> {
     let mut raw = Vec::new();
     fs::File::open(path.join("cmdline"))
@@ -331,6 +346,16 @@ mod tests {
         assert_eq!(stat.name, "worker (pool) 1");
         assert_eq!(stat.ticks, 613);
         assert_eq!(stat.started, 201);
+    }
+
+    #[test]
+    fn process_uptime_counts_whole_seconds_using_the_host_clock_ticks() {
+        let uptime = Duration::from_millis(20_500);
+        let ticks_per_second = NonZeroU64::new(100).unwrap();
+        assert_eq!(process_uptime(uptime, 1_050, ticks_per_second), Some(10));
+        assert_eq!(process_uptime(uptime, 1_051, ticks_per_second), Some(9));
+        assert_eq!(process_uptime(uptime, 2_050, ticks_per_second), Some(0));
+        assert_eq!(process_uptime(uptime, 2_051, ticks_per_second), None);
     }
 
     #[test]
