@@ -4,7 +4,7 @@ version = "1.0.0"
 edition = "2024"
 rust-version = "1.100"
 description = "Linux host and Docker monitoring agent for Nodeye"
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 readme = "README.md"
 
 [lints.rust]

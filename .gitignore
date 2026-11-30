@@ -17,8 +17,7 @@
 !/README.md
 !/CONTRIBUTING.md
 !/SECURITY.md
-!/LICENSE-MIT
-!/LICENSE-APACHE
+!/LICENSE
 !/docker/
 !/docker/agent.toml
 !/src/
