@@ -39,6 +39,9 @@
 !/docs/installation.md
 !/docs/configuration.md
 !/docs/operation.md
+!/docs/brand/
+!/docs/brand/logo-dark.png
+!/docs/brand/logo-light.png
 
 # Ignore local tooling and secret stores even inside source directories.
 .git/

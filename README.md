@@ -1,6 +1,20 @@
-# Nodeye Agent
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/logo-dark.png">
+    <img src="docs/brand/logo-light.png" width="84" height="84" alt="">
+  </picture>
+</p>
 
-Nodeye Agent is a lightweight monitoring agent for [Nodeye](https://nodeye.app/) that helps you monitor and manage your Linux servers and Docker containers from a single dashboard.
+<h1 align="center">Nodeye Agent</h1>
+
+<p align="center">Nodeye Agent is a lightweight monitoring agent for <a href="https://nodeye.app/">Nodeye</a> that helps you monitor and manage your Linux servers and Docker containers from a single dashboard.</p>
+
+<p align="center">
+  <a href="https://nodeye.app/">Nodeye</a> ·
+  <a href="#install-with-docker">Install with Docker</a> ·
+  <a href="#documentation">Documentation</a> ·
+  <a href="LICENSE">Apache License 2.0</a>
+</p>
 
 Track system performance, view container logs, monitor service availability, and manage Docker containers remotely. The agent continuously collects system metrics, even when disconnected from the Nodeye server, so you don't lose visibility into your infrastructure.
 
