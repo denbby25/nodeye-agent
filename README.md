@@ -88,4 +88,4 @@ Assign checks to this agent from the Nodeye console. Targets are reached from th
 
 ## License
 
-Available under the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), at your option.
+Available under the [Apache License 2.0](LICENSE).
