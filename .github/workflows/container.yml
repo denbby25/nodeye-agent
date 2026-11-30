@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main]
+    branches: [main, develop]
     tags: ['v*.*.*']
 
 permissions:
@@ -59,6 +59,8 @@ jobs:
               if release_tag != f'v{version}':
                   raise SystemExit(f'The release tag must match Cargo.toml (v{version})')
               tag = version
+          elif os.environ['GITHUB_REF_NAME'] == 'develop':
+              tag = 'beta'
 
           image = f"ghcr.io/{os.environ['GITHUB_REPOSITORY'].lower()}"
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
