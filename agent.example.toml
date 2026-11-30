@@ -2,6 +2,7 @@ server_url = "https://api.nodeye.app"
 # Set NODEYE_AGENT_SERVER_KEY_FILE to a private token file, or use NODEYE_AGENT_SERVER_KEY.
 # server_key = ""
 # server_ca_file = "/etc/nodeye/ca.pem"
+# Self-hosted HTTP is enabled by default. Set false to require HTTPS.
 # allow_insecure_server = false
 docker_socket = "/var/run/docker.sock"
 host_proc = "/proc"

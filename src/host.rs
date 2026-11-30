@@ -1,7 +1,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use nodeye_agent::protocol::{
@@ -66,7 +66,7 @@ impl HostSampler {
                 let metrics = HostMetrics {
                     memory,
                     swap,
-                    uptime_seconds: read_uptime(&proc),
+                    uptime_seconds: read_uptime(&proc).map(|uptime| uptime.as_secs()),
                     load: read_load(&proc),
                     addresses,
                     filesystems: read_filesystems(host_root.as_deref(), storage_paths.as_deref()),
@@ -118,7 +118,7 @@ impl HostSampler {
     }
 }
 
-fn read_cpu(proc: &Path) -> Option<(u64, u64)> {
+pub(crate) fn read_cpu(proc: &Path) -> Option<(u64, u64)> {
     let content = fs::read_to_string(proc.join("stat")).ok()?;
     let counters = content
         .lines()
@@ -172,15 +172,10 @@ fn memory_usage(total: Option<u64>, available: Option<u64>) -> Option<MemoryMetr
     })
 }
 
-fn read_uptime(proc: &Path) -> Option<u64> {
-    fs::read_to_string(proc.join("uptime"))
-        .ok()?
-        .split_whitespace()
-        .next()?
-        .split('.')
-        .next()?
-        .parse()
-        .ok()
+pub(crate) fn read_uptime(proc: &Path) -> Option<Duration> {
+    let content = fs::read_to_string(proc.join("uptime")).ok()?;
+    let seconds = content.split_whitespace().next()?.parse().ok()?;
+    Duration::try_from_secs_f64(seconds).ok()
 }
 
 fn read_load(proc: &Path) -> Option<LoadAverages> {

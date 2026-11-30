@@ -4,7 +4,7 @@ The agent polls its Linux host and local Docker Engine once per second. It buffe
 
 ## gRPC contract
 
-The agent dials `nodeye.agent.v1.AgentGateway/OpenSession` on the server with the enrollment token as Bearer metadata. The UUID prefix identifies the enrollment. The server sends `WatchTelemetry` after validating the agent hello. The agent sends one-second samples, one-second heartbeats, and inventory on connection and when it changes.
+The agent dials `nodeye.agent.v1.AgentGateway/OpenSession` on the server with the enrollment token as Bearer metadata. The URL scheme selects HTTP or HTTPS for that outbound connection. Self-hosted agents accept HTTP by default. Cloud credentials require HTTPS outside loopback. The UUID prefix identifies the enrollment. The server sends `WatchTelemetry` after validating the agent hello. The agent sends one-second samples, one-second heartbeats, and inventory on connection and when it changes.
 
 The server acknowledges the highest contiguous sequence after committing it. A reconnect replays up to 120 samples from the same process boot. Older unavailable sequences are reported as a gap. The agent continues to collect its own SQLite metrics if the server is unreachable.
 

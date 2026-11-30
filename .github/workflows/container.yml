@@ -10,9 +10,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
 jobs:
   build:
-    if: github.ref_type != 'tag'
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     steps:
       - name: Check out the agent
@@ -22,20 +26,21 @@ jobs:
       - name: Build the image
         run: docker build .
 
-  prepare-release:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+  prepare-image:
+    if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     outputs:
-      image: ${{ steps.release.outputs.image }}
-      version: ${{ steps.release.outputs.version }}
+      image: ${{ steps.metadata.outputs.image }}
+      tag: ${{ steps.metadata.outputs.tag }}
+      version: ${{ steps.metadata.outputs.version }}
     steps:
-      - name: Check out the release
+      - name: Check out the source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Validate the release version
-        id: release
+      - name: Choose the image tag
+        id: metadata
         shell: bash
         run: |
           python3 - <<'PY'
@@ -43,24 +48,28 @@ jobs:
           import re
           import tomllib
 
-          tag = os.environ['GITHUB_REF_NAME']
-          if not re.fullmatch(r'v(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}', tag):
-              raise SystemExit('Expected a release tag in vMAJOR.MINOR.PATCH format')
-
           with open('Cargo.toml', 'rb') as manifest:
               version = tomllib.load(manifest)['package']['version']
-          if tag != f'v{version}':
-              raise SystemExit(f'The release tag must match Cargo.toml (v{version})')
+
+          tag = 'latest'
+          if os.environ['GITHUB_REF_TYPE'] == 'tag':
+              release_tag = os.environ['GITHUB_REF_NAME']
+              if not re.fullmatch(r'v(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}', release_tag):
+                  raise SystemExit('Expected a release tag in vMAJOR.MINOR.PATCH format')
+              if release_tag != f'v{version}':
+                  raise SystemExit(f'The release tag must match Cargo.toml (v{version})')
+              tag = version
 
           image = f"ghcr.io/{os.environ['GITHUB_REPOSITORY'].lower()}"
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
               print(f'image={image}', file=output)
+              print(f'tag={tag}', file=output)
               print(f'version={version}', file=output)
           PY
 
-  build-release:
-    name: Build release (${{ matrix.arch }})
-    needs: prepare-release
+  build-platform:
+    name: Build platform image (${{ matrix.arch }})
+    needs: prepare-image
     runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
@@ -73,7 +82,7 @@ jobs:
       contents: read
       packages: write
     steps:
-      - name: Check out the release
+      - name: Check out the source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -92,11 +101,11 @@ jobs:
         with:
           context: .
           platforms: linux/${{ matrix.arch }}
-          outputs: type=image,name=${{ needs.prepare-release.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          outputs: type=image,name=${{ needs.prepare-image.outputs.image }},push-by-digest=true,name-canonical=true,push=true
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ needs.prepare-release.outputs.version }}
+            org.opencontainers.image.version=${{ needs.prepare-image.outputs.version }}
 
       - name: Record the image digest
         env:
@@ -111,7 +120,7 @@ jobs:
           overwrite: true
 
   publish:
-    needs: [prepare-release, build-release]
+    needs: [prepare-image, build-platform]
     runs-on: ubuntu-24.04
     permissions:
       packages: write
@@ -131,14 +140,13 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Publish the multi-platform image
         env:
-          IMAGE: ${{ needs.prepare-release.outputs.image }}
-          VERSION: ${{ needs.prepare-release.outputs.version }}
+          IMAGE: ${{ needs.prepare-image.outputs.image }}
+          IMAGE_TAG: ${{ needs.prepare-image.outputs.tag }}
         shell: bash
         run: |
           amd64_digest=$(cat "$RUNNER_TEMP/image-digests/digest-amd64/image-digest")
           arm64_digest=$(cat "$RUNNER_TEMP/image-digests/digest-arm64/image-digest")
           docker buildx imagetools create \
-            --tag "$IMAGE:$VERSION" \
-            --tag "$IMAGE:latest" \
+            --tag "$IMAGE:$IMAGE_TAG" \
             "$IMAGE@$amd64_digest" \
             "$IMAGE@$arm64_digest"

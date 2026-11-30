@@ -1,0 +1,421 @@
+use std::{
+    cmp::Ordering,
+    collections::HashMap,
+    fs,
+    io::{self, Read},
+    num::NonZeroU64,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use nodeye_agent::protocol::{HostProcess, HostProcessPage, ProcessSort, ReadHostProcesses};
+use tokio::{sync::Mutex, task};
+
+const PAGE_SIZE: usize = 10;
+const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+const MIN_SAMPLE_INTERVAL: Duration = Duration::from_millis(750);
+const MAX_BASELINE_AGE: Duration = Duration::from_secs(3);
+const MAX_COMMAND_BYTES: usize = 2048;
+
+#[derive(Clone)]
+pub(super) struct Processes {
+    proc: PathBuf,
+    cached: Arc<Mutex<Option<Snapshot>>>,
+}
+
+struct Snapshot {
+    sampled: Instant,
+    cpu: Vec<ProcessSample>,
+    memory: Vec<usize>,
+    names: Vec<usize>,
+    baseline: Arc<Baseline>,
+}
+
+#[derive(Clone)]
+struct ProcessSample {
+    row: HostProcess,
+    started: u64,
+}
+
+struct ProcessStat {
+    name: String,
+    ticks: u64,
+    started: u64,
+}
+
+impl Processes {
+    pub(super) fn new(proc: &Path) -> Self {
+        Self {
+            proc: proc.to_path_buf(),
+            cached: Arc::default(),
+        }
+    }
+
+    pub(super) async fn read(&self, request: ReadHostProcesses) -> HostProcessPage {
+        let mut response = HostProcessPage {
+            request_id: request.request_id,
+            failed: true,
+            ..HostProcessPage::default()
+        };
+        let Ok(sort @ (ProcessSort::Cpu | ProcessSort::Memory | ProcessSort::Name)) =
+            ProcessSort::try_from(request.sort)
+        else {
+            return response;
+        };
+        if request.page == 0 {
+            return response;
+        }
+        let mut cache = self.cached.lock().await;
+        let interval = if request.refresh {
+            MIN_SAMPLE_INTERVAL
+        } else {
+            SAMPLE_INTERVAL
+        };
+        if cache
+            .as_ref()
+            .is_none_or(|snapshot| snapshot.sampled.elapsed() >= interval)
+        {
+            let first = match cache.as_ref() {
+                Some(snapshot) if snapshot.sampled.elapsed() < MAX_BASELINE_AGE => {
+                    Arc::clone(&snapshot.baseline)
+                }
+                _ => {
+                    let proc = self.proc.clone();
+                    let Ok(Ok(first)) = task::spawn_blocking(move || baseline(&proc)).await else {
+                        return response;
+                    };
+                    tokio::time::sleep(SAMPLE_INTERVAL).await;
+                    Arc::new(first)
+                }
+            };
+            let proc = self.proc.clone();
+            let Ok(Ok(snapshot)) = task::spawn_blocking(move || sample(&proc, &first)).await else {
+                return response;
+            };
+            *cache = Some(snapshot);
+        }
+        if let Some(snapshot) = cache.as_ref() {
+            let (page, page_count, rows) = snapshot.page(sort, request.page);
+            drop(cache);
+            let proc = self.proc.clone();
+            let Ok(processes) = task::spawn_blocking(move || {
+                let timing = crate::host::read_uptime(&proc)
+                    .zip(NonZeroU64::new(rustix::param::clock_ticks_per_second()));
+                rows.into_iter()
+                    .map(|mut process| {
+                        let path = proc.join(process.row.pid.to_string());
+                        process.row.command_line = command_line(&path, process.started);
+                        process.row.uptime_seconds =
+                            timing.and_then(|(uptime, ticks_per_second)| {
+                                process_uptime(uptime, process.started, ticks_per_second)
+                            });
+                        process.row
+                    })
+                    .collect()
+            })
+            .await
+            else {
+                return response;
+            };
+            response.page = page;
+            response.page_count = page_count;
+            response.processes = processes;
+            response.failed = false;
+        }
+        response
+    }
+}
+
+impl Snapshot {
+    fn page(&self, sort: ProcessSort, requested: u32) -> (u32, u32, Vec<ProcessSample>) {
+        let page_count = self.cpu.len().div_ceil(PAGE_SIZE);
+        let page = (requested as usize).min(page_count.max(1));
+        let start = (page - 1) * PAGE_SIZE;
+        let order = match sort {
+            ProcessSort::Memory => Some(&self.memory),
+            ProcessSort::Name => Some(&self.names),
+            _ => None,
+        };
+        let processes = match order {
+            Some(indices) => indices
+                .iter()
+                .skip(start)
+                .take(PAGE_SIZE)
+                .map(|&index| self.cpu[index].clone())
+                .collect(),
+            None => self
+                .cpu
+                .iter()
+                .skip(start)
+                .take(PAGE_SIZE)
+                .cloned()
+                .collect(),
+        };
+        (page as u32, page_count as u32, processes)
+    }
+}
+
+struct Baseline {
+    total_ticks: Option<u64>,
+    processes: HashMap<u32, (u64, u64)>,
+}
+
+fn baseline(proc: &Path) -> io::Result<Baseline> {
+    let total_ticks = crate::host::read_cpu(proc).map(|(total, _)| total);
+    let processes = process_dirs(proc)?
+        .filter_map(|(pid, path)| {
+            let stat = read_process_stat(&path)?;
+            Some((pid, (stat.started, stat.ticks)))
+        })
+        .collect();
+    Ok(Baseline {
+        total_ticks,
+        processes,
+    })
+}
+
+fn sample(proc: &Path, first: &Baseline) -> io::Result<Snapshot> {
+    let current_ticks = crate::host::read_cpu(proc).map(|(total, _)| total);
+    let total_ticks = current_ticks
+        .zip(first.total_ticks)
+        .and_then(|(total, previous)| total.checked_sub(previous))
+        .filter(|&total| total > 0);
+    let mut processes = HashMap::new();
+    let mut cpu: Vec<_> = process_dirs(proc)?
+        .filter_map(|(pid, path)| {
+            let stat = read_process_stat(&path)?;
+            let cpu_percent = first
+                .processes
+                .get(&pid)
+                .filter(|&&(started, _)| started == stat.started)
+                .and_then(|&(_, ticks)| stat.ticks.checked_sub(ticks))
+                .zip(total_ticks)
+                .map(|(ticks, total)| (100.0 * ticks as f64 / total as f64).min(100.0));
+            processes.insert(pid, (stat.started, stat.ticks));
+            Some(ProcessSample {
+                started: stat.started,
+                row: HostProcess {
+                    pid,
+                    name: stat.name,
+                    cpu_percent,
+                    memory_bytes: resident_bytes(&path),
+                    command_line: None,
+                    uptime_seconds: None,
+                },
+            })
+        })
+        .collect();
+    cpu.sort_unstable_by(|a, b| {
+        b.row
+            .cpu_percent
+            .partial_cmp(&a.row.cpu_percent)
+            .unwrap_or(Ordering::Equal)
+            .then(a.row.pid.cmp(&b.row.pid))
+    });
+    let mut memory: Vec<_> = (0..cpu.len()).collect();
+    memory.sort_unstable_by(|&a, &b| {
+        cpu[b]
+            .row
+            .memory_bytes
+            .cmp(&cpu[a].row.memory_bytes)
+            .then(cpu[a].row.pid.cmp(&cpu[b].row.pid))
+    });
+    Ok(Snapshot {
+        sampled: Instant::now(),
+        names: name_order(&cpu),
+        cpu,
+        memory,
+        baseline: Arc::new(Baseline {
+            total_ticks: current_ticks,
+            processes,
+        }),
+    })
+}
+
+fn name_order(rows: &[ProcessSample]) -> Vec<usize> {
+    let mut indices: Vec<_> = (0..rows.len()).collect();
+    indices.sort_by_cached_key(|&index| {
+        let row = &rows[index].row;
+        (row.name.to_lowercase(), row.pid)
+    });
+    indices
+}
+
+fn process_dirs(proc: &Path) -> io::Result<impl Iterator<Item = (u32, PathBuf)>> {
+    Ok(fs::read_dir(proc)?.filter_map(|entry| {
+        let entry = entry.ok()?;
+        let pid = entry.file_name().to_str()?.parse().ok()?;
+        Some((pid, entry.path()))
+    }))
+}
+
+fn read_process_stat(path: &Path) -> Option<ProcessStat> {
+    let bytes = fs::read(path.join("stat")).ok()?;
+    parse_process_stat(&String::from_utf8_lossy(&bytes))
+}
+
+fn parse_process_stat(stat: &str) -> Option<ProcessStat> {
+    // The command name can contain spaces and closing parentheses.
+    let (_, fields) = stat.split_once('(')?;
+    let (name, fields) = fields.rsplit_once(')')?;
+    let mut fields = fields.split_whitespace();
+    let user: u64 = fields.nth(11)?.parse().ok()?;
+    let system: u64 = fields.next()?.parse().ok()?;
+    let started = fields.nth(6)?.parse().ok()?;
+    Some(ProcessStat {
+        name: name
+            .chars()
+            .take(128)
+            .map(|character| {
+                if character.is_control() {
+                    ' '
+                } else {
+                    character
+                }
+            })
+            .collect(),
+        ticks: user.checked_add(system)?,
+        started,
+    })
+}
+
+fn process_uptime(uptime: Duration, started: u64, ticks_per_second: NonZeroU64) -> Option<u64> {
+    const NANOS_PER_SECOND: u128 = Duration::from_secs(1).as_nanos();
+    let start_nanos = u128::from(started) * NANOS_PER_SECOND / u128::from(ticks_per_second.get());
+    let elapsed = uptime.as_nanos().checked_sub(start_nanos)?;
+    u64::try_from(elapsed / NANOS_PER_SECOND).ok()
+}
+
+fn command_line(path: &Path, started: u64) -> Option<String> {
+    let mut raw = Vec::new();
+    fs::File::open(path.join("cmdline"))
+        .ok()?
+        .take((MAX_COMMAND_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
+        .ok()?;
+    // The original process can exit while its row is cached.
+    if raw.is_empty() || read_process_stat(path)?.started != started {
+        return None;
+    }
+    let truncated = raw.len() > MAX_COMMAND_BYTES;
+    raw.truncate(MAX_COMMAND_BYTES);
+    Some(format_command(&raw, truncated))
+}
+
+fn format_command(raw: &[u8], truncated: bool) -> String {
+    let raw = raw.strip_suffix(&[0]).unwrap_or(raw);
+    let mut command: String = String::from_utf8_lossy(raw)
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    if truncated {
+        command.push('…');
+    }
+    command
+}
+
+fn resident_bytes(path: &Path) -> Option<u64> {
+    let bytes = fs::read(path.join("status")).ok()?;
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1024)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_stat_handles_delimiters_in_the_command_name() {
+        let stat = parse_process_stat(
+            "123 (worker (pool) 1) R 1 2 3 4 5 6 7 8 9 10 570 43 14 15 16 17 18 19 201 0",
+        )
+        .unwrap();
+        assert_eq!(stat.name, "worker (pool) 1");
+        assert_eq!(stat.ticks, 613);
+        assert_eq!(stat.started, 201);
+    }
+
+    #[test]
+    fn process_uptime_counts_whole_seconds_using_the_host_clock_ticks() {
+        let uptime = Duration::from_millis(20_500);
+        let ticks_per_second = NonZeroU64::new(100).unwrap();
+        assert_eq!(process_uptime(uptime, 1_050, ticks_per_second), Some(10));
+        assert_eq!(process_uptime(uptime, 1_051, ticks_per_second), Some(9));
+        assert_eq!(process_uptime(uptime, 2_050, ticks_per_second), Some(0));
+        assert_eq!(process_uptime(uptime, 2_051, ticks_per_second), None);
+    }
+
+    #[test]
+    fn command_display_separates_arguments_and_marks_truncated_input() {
+        assert_eq!(
+            format_command(b"/usr/bin/worker\0--flag\0value\0", false),
+            "/usr/bin/worker --flag value"
+        );
+        assert_eq!(
+            format_command(b"worker\0line\nbreak", true),
+            "worker line break…"
+        );
+    }
+
+    #[test]
+    fn name_order_ignores_case_and_breaks_ties_by_pid() {
+        let rows: Vec<_> = [(5, "zsh"), (7, "Agent"), (2, "agent"), (4, "Bash")]
+            .into_iter()
+            .map(|(pid, name)| ProcessSample {
+                row: HostProcess {
+                    pid,
+                    name: name.into(),
+                    ..HostProcess::default()
+                },
+                started: 0,
+            })
+            .collect();
+        assert_eq!(name_order(&rows), [2, 1, 3, 0]);
+    }
+
+    #[test]
+    fn process_pages_follow_the_selected_order_and_clamp_to_the_last_page() {
+        let snapshot = Snapshot {
+            sampled: Instant::now(),
+            cpu: (1..=12)
+                .map(|pid| ProcessSample {
+                    row: HostProcess {
+                        pid,
+                        ..HostProcess::default()
+                    },
+                    started: 0,
+                })
+                .collect(),
+            memory: (0..12).rev().collect(),
+            names: (0..12).collect(),
+            baseline: Arc::new(Baseline {
+                total_ticks: None,
+                processes: HashMap::new(),
+            }),
+        };
+        let (page, count, rows) = snapshot.page(ProcessSort::Cpu, 99);
+        assert_eq!((page, count), (2, 2));
+        assert_eq!(
+            rows.iter()
+                .map(|process| process.row.pid)
+                .collect::<Vec<_>>(),
+            [11, 12]
+        );
+        let (_, _, rows) = snapshot.page(ProcessSort::Memory, 1);
+        assert_eq!(rows.len(), 10);
+        assert_eq!(rows[0].row.pid, 12);
+    }
+}

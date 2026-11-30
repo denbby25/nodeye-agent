@@ -4,9 +4,8 @@ services:
     restart: unless-stopped
     network_mode: host
     environment:
-      NODEYE_AGENT_SERVER_URL: ${NODEYE_AGENT_SERVER_URL:?Set the server origin in .env}
+      NODEYE_AGENT_SERVER_URL:
       NODEYE_AGENT_SERVER_KEY_FILE: /run/secrets/enrollment_key
-      NODEYE_AGENT_MONITOR_HOST_NETWORK: "true"
     secrets:
       - enrollment_key
     volumes:

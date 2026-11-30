@@ -24,6 +24,7 @@ message AgentFrame {
     MetricHistoryChunk metric_history = 9;
     DockerPruneResult docker_prune_result = 10;
     UptimeResult uptime_result = 11;
+    HostProcessPage host_process_page = 12;
   }
 }
 
@@ -41,6 +42,7 @@ message ServerFrame {
     UptimeMonitors uptime_monitors = 10;
     UptimeAck uptime_ack = 11;
     ReadDockerPruneResult read_docker_prune_result = 12;
+    ReadHostProcesses read_host_processes = 13;
   }
 }
 
@@ -78,6 +80,42 @@ enum Capability {
   CAPABILITY_DOCKER_PRUNE = 12;
   CAPABILITY_UPTIME = 13;
   CAPABILITY_DOCKER_PRUNE_JOURNAL = 14;
+  CAPABILITY_HOST_PROCESSES = 15;
+  CAPABILITY_HOST_PROCESS_NAME_SORT = 16;
+}
+
+enum ProcessSort {
+  PROCESS_SORT_UNSPECIFIED = 0;
+  PROCESS_SORT_CPU = 1;
+  PROCESS_SORT_MEMORY = 2;
+  PROCESS_SORT_NAME = 3;
+}
+
+// Return up to ten rows from the current process snapshot, in the requested order.
+message ReadHostProcesses {
+  string request_id = 1;
+  ProcessSort sort = 2;
+  uint32 page = 3;
+  bool refresh = 4;
+}
+
+message HostProcessPage {
+  string request_id = 1;
+  uint32 page = 2;
+  uint32 page_count = 3;
+  repeated HostProcess processes = 4;
+  bool failed = 5;
+}
+
+message HostProcess {
+  uint32 pid = 1;
+  string name = 2;
+  // Share of the host's total logical CPU capacity over the sampling interval.
+  optional double cpu_percent = 3;
+  optional uint64 memory_bytes = 4;
+  optional string command_line = 5;
+  // Whole seconds elapsed since the process started.
+  optional uint64 uptime_seconds = 6;
 }
 
 // A complete replacement for this enrollment. Checks run on the agent.

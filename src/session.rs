@@ -1,4 +1,7 @@
+mod processes;
 mod telemetry;
+
+use processes::Processes;
 
 pub(crate) use telemetry::Telemetry;
 use telemetry::observed_millis;
@@ -7,6 +10,7 @@ use std::{
     collections::BTreeMap,
     error::Error,
     fmt, io,
+    path::Path,
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -28,6 +32,12 @@ use uuid::Uuid;
 
 use crate::{config::Config, remote_docker::RemoteDocker, repository::Repository, uptime::Uptime};
 
+struct Services<'a> {
+    remote: Arc<RemoteDocker>,
+    uptime: Arc<Uptime>,
+    host_proc: &'a Path,
+}
+
 pub async fn run(
     config: &Config,
     repository: &Repository,
@@ -43,8 +53,15 @@ pub async fn run(
     ));
     let uptime = Uptime::start(config);
     let uptime_push_url = uptime.listen(config).await;
+    let services = Services {
+        remote,
+        uptime,
+        host_proc: &config.host_proc,
+    };
     let mut capabilities = vec![
         Capability::HostMetrics,
+        Capability::HostProcesses,
+        Capability::HostProcessNameSort,
         Capability::HostFilesystems,
         Capability::DockerMetrics,
         Capability::ContainerLogs,
@@ -77,15 +94,14 @@ pub async fn run(
             &hello,
             telemetry,
             repository,
-            &remote,
-            &uptime,
+            &services,
         )
         .await;
         if outcome
             .as_ref()
             .is_err_and(|error| error.status.code() == tonic::Code::Unauthenticated)
         {
-            uptime.revoke();
+            services.uptime.revoke();
         }
         if start.elapsed() >= Duration::from_secs(30) {
             backoff = 1;
@@ -206,8 +222,7 @@ async fn connect(
     hello: &AgentHello,
     telemetry: &Telemetry,
     repository: &Repository,
-    remote: &Arc<RemoteDocker>,
-    uptime: &Uptime,
+    services: &Services<'_>,
 ) -> Result<(), SessionFailure> {
     let channel = endpoint.connect().await.map_err(|error| {
         let mut status = Status::unavailable("cannot reach server");
@@ -244,11 +259,10 @@ async fn connect(
         telemetry,
         &sender,
         repository,
-        remote,
-        uptime,
+        services,
     )
     .await;
-    remote.close_all_logs();
+    services.remote.close_all_logs();
     result.map_err(|status| SessionFailure {
         stage: "session stream",
         status,
@@ -262,9 +276,15 @@ async fn drive(
     telemetry: &Telemetry,
     sender: &mpsc::Sender<AgentFrame>,
     repository: &Repository,
-    remote: &Arc<RemoteDocker>,
-    uptime: &Uptime,
+    services: &Services<'_>,
 ) -> Result<(), Status> {
+    let Services {
+        remote,
+        uptime,
+        host_proc,
+    } = services;
+    let processes = Processes::new(host_proc);
+    let mut process_reads = tokio::task::JoinSet::new();
     let mut latest = telemetry.updated.subscribe();
     let mut heartbeat = time::interval(Duration::from_secs(1));
     heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -342,6 +362,23 @@ async fn drive(
                     Some(server_frame::Payload::UptimeAck(value)) if value.through_sequence <= uptime_sent => {
                         uptime.acknowledge(value.through_sequence);
                     }
+                    Some(server_frame::Payload::ReadHostProcesses(request)) => {
+                        while process_reads.try_join_next().is_some() {}
+                        if process_reads.is_empty() {
+                            let processes = processes.clone();
+                            let sender = sender.clone();
+                            process_reads.spawn(async move {
+                                let response = processes.read(request).await;
+                                let _ = time::timeout(Duration::from_secs(2), sender.send(AgentFrame {
+                                    payload: Some(Payload::HostProcessPage(response)),
+                                })).await;
+                            });
+                        } else {
+                            queue(sender, Payload::HostProcessPage(wire::HostProcessPage {
+                                request_id: request.request_id, failed: true, ..Default::default()
+                            }))?;
+                        }
+                    }
                     Some(server_frame::Payload::ReadMetricHistory(request)) => {
                         while history.try_join_next().is_some() {}
                         if history.is_empty() {
@@ -358,6 +395,7 @@ async fn drive(
                 }
             }
             _ = latest.changed() => {},
+            _ = process_reads.join_next(), if !process_reads.is_empty() => {},
             _ = history.join_next(), if !history.is_empty() => {},
             _ = operation_watches.join_next(), if !operation_watches.is_empty() => {},
             _ = image_checks.join_next(), if !image_checks.is_empty() => {},
