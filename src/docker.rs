@@ -474,15 +474,31 @@ fn container_state(container: &ContainerSummary) -> ContainerState {
     }
 }
 
-fn container_record(container: &ContainerSummary) -> ContainerRecord {
+fn container_health(container: &ContainerSummary) -> ContainerHealth {
     use bollard::models::ContainerSummaryHealthStatusEnum as Health;
-    let health = match container.health.as_ref().and_then(|health| health.status) {
+    match container.health.as_ref().and_then(|health| health.status) {
         Some(Health::HEALTHY) => ContainerHealth::Healthy,
         Some(Health::UNHEALTHY) => ContainerHealth::Unhealthy,
         Some(Health::STARTING) => ContainerHealth::Starting,
         Some(Health::NONE) => ContainerHealth::None,
-        _ => ContainerHealth::Unspecified,
-    };
+        _ => {
+            // Before API v1.52 Docker included health in the summary status text.
+            let suffix = container
+                .status
+                .as_deref()
+                .and_then(|status| status.rsplit_once(" ("))
+                .and_then(|(_, suffix)| suffix.strip_suffix(')'));
+            match suffix {
+                Some("healthy") => ContainerHealth::Healthy,
+                Some("unhealthy") => ContainerHealth::Unhealthy,
+                Some("health: starting") => ContainerHealth::Starting,
+                _ => ContainerHealth::Unspecified,
+            }
+        }
+    }
+}
+
+fn container_record(container: &ContainerSummary) -> ContainerRecord {
     let mut ports: Vec<_> = container
         .ports
         .iter()
@@ -510,7 +526,7 @@ fn container_record(container: &ContainerSummary) -> ContainerRecord {
         image_reference: container.image.clone().unwrap_or_default(),
         image_id: container.image_id.clone().unwrap_or_default(),
         state: container_state(container).into(),
-        health: health.into(),
+        health: container_health(container).into(),
         ports,
         addresses: container
             .network_settings
@@ -785,7 +801,7 @@ mod tests {
 
     use axum::{Json, Router, routing::get};
     use bollard::{API_DEFAULT_VERSION, Docker, models::ContainerSummary};
-    use nodeye_agent::protocol::{DockerHost, DockerResources};
+    use nodeye_agent::protocol::{ContainerHealth, DockerHost, DockerResources};
     use prost_types::Timestamp;
     use tokio::{net::UnixListener, time::Instant};
 
@@ -818,6 +834,42 @@ mod tests {
         enrich_record(&mut record, &inspection);
         assert_eq!(record.addresses[0].network, "fallback");
         assert_eq!(record.addresses[0].ip, "172.24.0.2");
+    }
+
+    #[test]
+    fn docker_inventory_reads_health_from_modern_and_legacy_summaries() {
+        for (status, structured, expected) in [
+            ("Up 5 seconds (unhealthy)", None, ContainerHealth::Unhealthy),
+            ("Up 5 seconds (healthy)", None, ContainerHealth::Healthy),
+            (
+                "Up 5 seconds (health: starting)",
+                None,
+                ContainerHealth::Starting,
+            ),
+            ("Up 5 seconds", None, ContainerHealth::Unspecified),
+            (
+                "Exited (1) 5 seconds ago",
+                None,
+                ContainerHealth::Unspecified,
+            ),
+            (
+                "Up 5 seconds (unhealthy)",
+                Some("healthy"),
+                ContainerHealth::Healthy,
+            ),
+            (
+                "Up 5 seconds (unhealthy)",
+                Some("none"),
+                ContainerHealth::None,
+            ),
+        ] {
+            let mut json = serde_json::json!({"Status": status});
+            if let Some(health) = structured {
+                json["Health"] = serde_json::json!({"Status": health});
+            }
+            let summary = serde_json::from_value(json).unwrap();
+            assert_eq!(container_record(&summary).health(), expected, "{status}");
+        }
     }
 
     #[tokio::test]
