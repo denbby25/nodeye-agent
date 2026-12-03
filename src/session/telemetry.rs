@@ -70,18 +70,18 @@ impl Telemetry {
         if step < 30_000 || request.start_millis <= 0 {
             return BTreeMap::new();
         }
-        self.data
-            .lock()
-            .expect("metric buffer")
-            .batches
-            .iter()
-            .filter_map(|batch| {
-                let time = observed_millis(batch)?;
-                (request.start_millis..request.end_millis)
-                    .contains(&time)
-                    .then(|| ((time - request.start_millis) / step, batch.clone()))
-            })
-            .collect()
+        let data = self.data.lock().expect("metric buffer");
+        let mut samples = BTreeMap::new();
+        for batch in data.batches.iter().rev() {
+            if let Some(time) = observed_millis(batch)
+                && (request.start_millis..request.end_millis).contains(&time)
+            {
+                samples
+                    .entry((time - request.start_millis) / step)
+                    .or_insert_with(|| batch.clone());
+            }
+        }
+        samples
     }
 
     pub(super) fn send(

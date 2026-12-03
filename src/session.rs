@@ -22,7 +22,7 @@ use nodeye_agent::protocol::{
 use prost::Message;
 use prost_types::Timestamp;
 use tokio::{sync::mpsc, time};
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 use tonic::{
     Request, Status, Streaming,
     metadata::{Ascii, MetadataMap, MetadataValue},
@@ -32,10 +32,24 @@ use uuid::Uuid;
 
 use crate::{config::Config, remote_docker::RemoteDocker, repository::Repository, uptime::Uptime};
 
+const HISTORY_SEND_TIMEOUT: Duration = Duration::from_secs(12);
+
 struct Services<'a> {
     remote: Arc<RemoteDocker>,
     uptime: Arc<Uptime>,
     host_proc: &'a Path,
+}
+
+fn outbound_frames() -> (
+    mpsc::Sender<AgentFrame>,
+    mpsc::Sender<AgentFrame>,
+    impl Stream<Item = AgentFrame>,
+) {
+    let (sender, receiver) = mpsc::channel(64);
+    let (history_sender, history_receiver) = mpsc::channel(4);
+    // A history burst must leave room for heartbeats and interactive replies.
+    let frames = ReceiverStream::new(receiver).merge(ReceiverStream::new(history_receiver));
+    (sender, history_sender, frames)
 }
 
 pub async fn run(
@@ -235,7 +249,7 @@ async fn connect(
         }
     })?;
     let mut client = AgentGatewayClient::new(channel).max_encoding_message_size(512 * 1024);
-    let (sender, receiver) = mpsc::channel(64);
+    let (sender, history_sender, frames) = outbound_frames();
     let open_failed = |status| SessionFailure {
         stage: "OpenSession",
         status,
@@ -243,7 +257,7 @@ async fn connect(
         challenged: false,
     };
     queue(&sender, Payload::Hello(hello.clone())).map_err(open_failed)?;
-    let mut request = Request::new(ReceiverStream::new(receiver));
+    let mut request = Request::new(frames);
     request
         .metadata_mut()
         .insert("authorization", authorization.clone());
@@ -258,6 +272,7 @@ async fn connect(
         response.into_inner(),
         telemetry,
         &sender,
+        &history_sender,
         repository,
         services,
     )
@@ -275,6 +290,7 @@ async fn drive(
     mut inbound: Streaming<wire::ServerFrame>,
     telemetry: &Telemetry,
     sender: &mpsc::Sender<AgentFrame>,
+    history_sender: &mpsc::Sender<AgentFrame>,
     repository: &Repository,
     services: &Services<'_>,
 ) -> Result<(), Status> {
@@ -383,7 +399,7 @@ async fn drive(
                         while history.try_join_next().is_some() {}
                         if history.is_empty() {
                             let tail = telemetry.history_tail(&request);
-                            history.spawn(send_history(repository.clone(), sender.clone(), request, tail));
+                            history.spawn(send_history(repository.clone(), history_sender.clone(), request, tail));
                         } else {
                             log::debug!("Rejected metric history request while another was active");
                             queue(sender, Payload::MetricHistory(wire::MetricHistoryChunk {
@@ -426,17 +442,21 @@ async fn send_history(
         && step >= 30_000
         && bounds.is_some_and(|span| span > 0 && span <= 30 * 86_400_000 && span <= step * 120);
     let complete = valid
-        && time::timeout(Duration::from_secs(4), async {
+        && time::timeout(HISTORY_SEND_TIMEOUT, async {
             let rows = repository
                 .history(request.start_millis, request.end_millis, step)
                 .await
+                .map_err(|error| {
+                    log::warn!("Metric history request {id} could not read SQLite: {error}");
+                })
                 .ok()?;
             for row in rows {
                 let sample = MetricBatch::decode(row.as_slice()).ok()?;
                 let slot = (observed_millis(&sample)? - request.start_millis) / step;
                 samples.entry(slot).or_insert(sample);
             }
-            for sample in samples.into_values() {
+            for mut sample in samples.into_values() {
+                compact_history_sample(&mut sample);
                 let chunk = wire::MetricHistoryChunk {
                     request_id: id.clone(),
                     sample: Some(sample),
@@ -480,6 +500,48 @@ async fn send_history(
     .await;
 }
 
+// Stored samples also serve live telemetry. History only needs fields used by chart frames.
+fn compact_history_sample(sample: &mut MetricBatch) {
+    sample.boot_id.clear();
+    sample.sequence = 0;
+    if let Some(host) = sample.host.as_mut() {
+        host.addresses.clear();
+        host.uptime_seconds = None;
+        host.swap = None;
+        if host.filesystems.len() > 1 {
+            let mut found_root = false;
+            host.filesystems.retain(|disk| {
+                let first_root = disk.path == "/" && !found_root;
+                found_root |= first_root;
+                first_root
+            });
+        }
+        if let Some(network) = host.network.as_mut() {
+            for link in &mut network.interfaces {
+                link.received_bytes = 0;
+                link.transmitted_bytes = 0;
+                link.link_bits_per_second = None;
+            }
+        }
+    }
+    sample.containers.truncate(500);
+    for container in &mut sample.containers {
+        container.observed_at = None;
+        container.block_io = None;
+        if let Some(memory) = container.memory.as_mut() {
+            memory.capacity_bytes = 0;
+        }
+        if let Some(network) = container.network.as_mut() {
+            for link in &mut network.interfaces {
+                link.name.clear();
+                link.received_bytes = 0;
+                link.transmitted_bytes = 0;
+                link.link_bits_per_second = None;
+            }
+        }
+    }
+}
+
 fn queue(sender: &mpsc::Sender<AgentFrame>, payload: Payload) -> Result<(), Status> {
     sender
         .try_send(AgentFrame {
@@ -491,6 +553,88 @@ fn queue(sender: &mpsc::Sender<AgentFrame>, payload: Payload) -> Result<(), Stat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn history_backpressure_keeps_heartbeats_moving() -> Result<(), Box<dyn Error>> {
+        let (sender, history_sender, mut stream) = outbound_frames();
+        let repository = Repository::open(Path::new(":memory:"), 30).await?;
+        let start = 30_000_i64;
+        let samples = (0..120)
+            .map(|slot| {
+                let sample = MetricBatch {
+                    boot_id: "live-only-id".into(),
+                    sequence: slot as u64 + 1,
+                    observed_at: Some(Timestamp {
+                        seconds: (slot + 1) * 30,
+                        nanos: 0,
+                    }),
+                    containers: vec![wire::ContainerMetrics {
+                        docker_id: "docker-id".into(),
+                        cpu_percent: Some(275.0),
+                        memory: Some(wire::MemoryMetrics {
+                            used_bytes: 64,
+                            capacity_bytes: 1024,
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                (slot, sample)
+            })
+            .collect();
+        let request = wire::ReadMetricHistory {
+            request_id: Uuid::new_v4().to_string(),
+            start_millis: start,
+            end_millis: start + 120 * 30_000,
+            step_seconds: 30,
+        };
+        let transfer = tokio::spawn(send_history(
+            repository,
+            history_sender.clone(),
+            request,
+            samples,
+        ));
+        time::timeout(Duration::from_secs(2), async {
+            while history_sender.capacity() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert!(!transfer.is_finished());
+        queue(&sender, Payload::Heartbeat(Heartbeat::default()))?;
+
+        let mut count = 0;
+        let mut heartbeat = false;
+        loop {
+            let frame = time::timeout(Duration::from_secs(2), stream.next())
+                .await?
+                .unwrap();
+            match frame.payload.unwrap() {
+                Payload::Heartbeat(_) => {
+                    assert!(count <= 1);
+                    heartbeat = true;
+                }
+                Payload::MetricHistory(chunk) if chunk.done => {
+                    assert!(!chunk.failed);
+                    break;
+                }
+                Payload::MetricHistory(chunk) => {
+                    let sample = chunk.sample.unwrap();
+                    assert!(sample.boot_id.is_empty());
+                    let container = &sample.containers[0];
+                    assert_eq!(container.cpu_percent, Some(275.0));
+                    assert_eq!(container.memory.as_ref().unwrap().used_bytes, 64);
+                    assert_eq!(container.memory.as_ref().unwrap().capacity_bytes, 0);
+                    count += 1;
+                }
+                _ => panic!("Unexpected outbound frame"),
+            }
+        }
+        transfer.await?;
+        assert!(heartbeat);
+        assert_eq!(count, 120);
+        Ok(())
+    }
 
     #[test]
     fn reports_the_http_status_and_hides_unrecognized_server_messages() {
