@@ -507,7 +507,6 @@ fn compact_history_sample(sample: &mut MetricBatch) {
     if let Some(host) = sample.host.as_mut() {
         host.addresses.clear();
         host.uptime_seconds = None;
-        host.swap = None;
         if host.filesystems.len() > 1 {
             let mut found_root = false;
             host.filesystems.retain(|disk| {
@@ -568,6 +567,13 @@ mod tests {
                         seconds: (slot + 1) * 30,
                         nanos: 0,
                     }),
+                    host: Some(wire::HostMetrics {
+                        swap: Some(wire::MemoryMetrics {
+                            used_bytes: 128,
+                            capacity_bytes: 2048,
+                        }),
+                        ..Default::default()
+                    }),
                     containers: vec![wire::ContainerMetrics {
                         docker_id: "docker-id".into(),
                         cpu_percent: Some(275.0),
@@ -621,6 +627,8 @@ mod tests {
                 Payload::MetricHistory(chunk) => {
                     let sample = chunk.sample.unwrap();
                     assert!(sample.boot_id.is_empty());
+                    let swap = sample.host.unwrap().swap.unwrap();
+                    assert_eq!((swap.used_bytes, swap.capacity_bytes), (128, 2048));
                     let container = &sample.containers[0];
                     assert_eq!(container.cpu_percent, Some(275.0));
                     assert_eq!(container.memory.as_ref().unwrap().used_bytes, 64);
