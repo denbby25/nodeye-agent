@@ -5,15 +5,12 @@ use bollard::{
         ContainerCreateBody, ContainerInspectResponse, EndpointSettings, MountPointTypeEnum,
         NetworkingConfig,
     },
-    query_parameters::{
-        CreateContainerOptionsBuilder, CreateImageOptionsBuilder, RenameContainerOptionsBuilder,
-    },
+    query_parameters::{CreateContainerOptionsBuilder, RenameContainerOptionsBuilder},
 };
-use futures_util::TryStreamExt;
 use nodeye_agent::protocol::{DockerErrorCode, OperationOutcome, OperationPhase, OperationResult};
 use uuid::Uuid;
 
-use crate::remote_docker::{Reporter, result, success, unknown, wait_for_state};
+use crate::remote_docker::{Reporter, pull_image, result, success, unknown, wait_for_state};
 
 pub(crate) async fn run(
     client: &Docker,
@@ -57,17 +54,8 @@ pub(crate) async fn run(
         format!("{image}:latest")
     };
     reporter.step(OperationPhase::Pulling, "Pulling the configured image");
-    let pull = client.create_image(
-        Some(
-            CreateImageOptionsBuilder::new()
-                .from_image(&reference)
-                .build(),
-        ),
-        None,
-        None,
-    );
-    if pull.try_for_each(|_| async { Ok(()) }).await.is_err() {
-        return failed("Docker could not pull the configured image.");
+    if let Err(message) = pull_image(client, &reference, reporter).await {
+        return failed(&message);
     }
     let Ok(latest) = client.inspect_container(target, None).await else {
         return failed("Docker could not verify the original container after pulling the image.");

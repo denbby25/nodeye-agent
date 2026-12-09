@@ -4,14 +4,16 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use bollard::{
-    API_DEFAULT_VERSION, Docker, errors::Error as DockerClientError,
-    models::ContainerInspectResponse, query_parameters::LogsOptions,
+    API_DEFAULT_VERSION, Docker,
+    errors::Error as DockerClientError,
+    models::{ContainerInspectResponse, CreateImageInfo},
+    query_parameters::{CreateImageOptionsBuilder, LogsOptions},
 };
-use futures_util::{StreamExt, TryStreamExt};
+use futures_util::StreamExt;
 use nodeye_agent::protocol::{
     AgentFrame, CheckImageUpdate, ConsoleChannel, ConsoleChunk, ContainerAction, ContainerLogChunk,
     ContainerLogEvent, ContainerOperationEvent, DockerError, DockerErrorCode, DockerPrune,
@@ -505,23 +507,13 @@ impl RemoteDocker {
             } else {
                 format!("{reference}:latest")
             };
-            let options = bollard::query_parameters::CreateImageOptionsBuilder::new()
-                .from_image(&tag)
-                .build();
             reporter.step(OperationPhase::Pulling, "Pulling the updated image");
-            return match time::timeout_at(
-                expires,
-                client
-                    .create_image(Some(options), None, None)
-                    .try_for_each(|_| async { Ok(()) }),
-            )
-            .await
-            {
+            return match time::timeout_at(expires, pull_image(&client, &tag, reporter)).await {
                 Ok(Ok(())) => success(),
-                Ok(Err(_)) => result(
+                Ok(Err(message)) => result(
                     OperationOutcome::Failed,
                     DockerErrorCode::EngineFailure,
-                    "Docker could not pull the updated image.",
+                    &message,
                 ),
                 Err(_) => unknown(),
             };
@@ -733,6 +725,23 @@ impl Reporter<'_> {
             })),
         });
     }
+
+    pub fn output(&mut self, text: &str) {
+        self.sequence += 1;
+        let bytes = text.as_bytes();
+        let bytes = &bytes[..bytes.len().min(4096)];
+        let _ = self.sender.try_send(AgentFrame {
+            payload: Some(Payload::Operation(ContainerOperationEvent {
+                operation_id: self.id.to_owned(),
+                sequence: self.sequence,
+                observed_at: Some(Timestamp::from(SystemTime::now())),
+                event: Some(OperationEvent::Output(ConsoleChunk {
+                    channel: ConsoleChannel::Stdout as i32,
+                    data: bytes.to_vec(),
+                })),
+            })),
+        });
+    }
 }
 
 pub(crate) fn success() -> OperationResult {
@@ -764,4 +773,183 @@ pub(crate) async fn wait_for_state(client: &Docker, target: &str, running: bool)
         }
     }
     false
+}
+
+#[derive(Default)]
+pub(crate) struct PullOutput {
+    last: Option<String>,
+    last_at: Option<Instant>,
+}
+
+impl PullOutput {
+    fn observe(&mut self, now: Instant, line: &str) -> bool {
+        if self.last.as_deref() == Some(line) {
+            return false;
+        }
+        let terminal = [
+            "Pull complete",
+            "Already exists",
+            "Download complete",
+            "Verifying Checksum",
+        ]
+        .iter()
+        .any(|marker| line.contains(marker));
+        if !terminal
+            && self
+                .last_at
+                .is_some_and(|last| now.duration_since(last) < Duration::from_millis(100))
+        {
+            return false;
+        }
+        self.last = Some(line.to_owned());
+        self.last_at = Some(now);
+        true
+    }
+}
+
+pub(crate) async fn pull_image(
+    client: &Docker,
+    reference: &str,
+    reporter: &mut Reporter<'_>,
+) -> Result<(), String> {
+    let options = CreateImageOptionsBuilder::new()
+        .from_image(reference)
+        .build();
+    let mut stream = client.create_image(Some(options), None, None);
+    let mut output = PullOutput::default();
+    while let Some(item) = stream.next().await {
+        let info = item.map_err(|_| "Docker could not pull the image.".to_owned())?;
+        if let Some(message) = pull_error(&info) {
+            return Err(message);
+        }
+        if let Some(line) = pull_line(&info)
+            && output.observe(Instant::now(), &line)
+        {
+            reporter.output(&format!("{line}\n"));
+        }
+    }
+    Ok(())
+}
+
+fn human_bytes(bytes: i64) -> String {
+    if bytes <= 0 {
+        return "0B".into();
+    }
+    const UNITS: [&str; 5] = ["B", "kB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1000.0 && unit < UNITS.len() - 1 {
+        value /= 1000.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes}B")
+    } else {
+        format!("{value:.1}{}", UNITS[unit])
+    }
+}
+
+fn pull_line(info: &CreateImageInfo) -> Option<String> {
+    let status = info.status.as_deref()?.trim();
+    if status.is_empty() {
+        return None;
+    }
+    let layer = info
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let progress = info.progress_detail.as_ref().and_then(|detail| {
+        let current = detail.current.filter(|current| *current > 0)?;
+        Some(match detail.total.filter(|total| *total > 0) {
+            Some(total) => format!("{}/{}", human_bytes(current), human_bytes(total)),
+            None => human_bytes(current),
+        })
+    });
+    Some(match (layer, progress) {
+        (Some(layer), Some(progress)) => format!("{layer}: {status} {progress}"),
+        (Some(layer), None) => format!("{layer}: {status}"),
+        (None, Some(progress)) => format!("{status} {progress}"),
+        (None, None) => status.to_owned(),
+    })
+}
+
+fn pull_error(info: &CreateImageInfo) -> Option<String> {
+    info.error_detail.as_ref()?.message.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bollard::models::{CreateImageInfo, ErrorDetail, ProgressDetail};
+
+    #[test]
+    fn human_bytes_uses_decimal_units() {
+        assert_eq!(human_bytes(999), "999B");
+        assert_eq!(human_bytes(1_500), "1.5kB");
+        assert_eq!(human_bytes(12_300_000), "12.3MB");
+        assert_eq!(human_bytes(-1), "0B");
+    }
+
+    #[test]
+    fn pull_line_includes_layer_status_and_progress() {
+        let info = CreateImageInfo {
+            id: Some("3f4a2b1c".into()),
+            status: Some("Downloading".into()),
+            progress_detail: Some(ProgressDetail {
+                current: Some(12_300_000),
+                total: Some(45_600_000),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            pull_line(&info).as_deref(),
+            Some("3f4a2b1c: Downloading 12.3MB/45.6MB")
+        );
+    }
+
+    #[test]
+    fn pull_line_skips_empty_status_and_reports_errors() {
+        assert_eq!(pull_line(&CreateImageInfo::default()), None);
+        let failed = CreateImageInfo {
+            error_detail: Some(ErrorDetail {
+                message: Some("manifest unknown".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(pull_error(&failed).as_deref(), Some("manifest unknown"));
+    }
+
+    #[test]
+    fn pull_output_dedupes_and_throttles_but_keeps_terminal_lines() {
+        let base = std::time::Instant::now();
+        let mut output = PullOutput::default();
+        assert!(output.observe(base, "a: Downloading 1MB/2MB"));
+        assert!(!output.observe(base + Duration::from_millis(20), "a: Downloading 1MB/2MB"));
+        assert!(!output.observe(base + Duration::from_millis(20), "a: Downloading 2MB/2MB"));
+        assert!(output.observe(base + Duration::from_millis(120), "a: Downloading 2MB/2MB"));
+        assert!(output.observe(base + Duration::from_millis(130), "a: Pull complete"));
+    }
+
+    #[tokio::test]
+    async fn reporter_output_sends_a_console_chunk() {
+        let (sender, mut receiver) = mpsc::channel(4);
+        let mut reporter = Reporter {
+            id: "op",
+            sender: &sender,
+            sequence: 0,
+        };
+        reporter.output("hello\n");
+        let frame = receiver.recv().await.expect("frame");
+        let Some(Payload::Operation(event)) = frame.payload else {
+            panic!("operation frame");
+        };
+        assert_eq!(event.sequence, 1);
+        let Some(OperationEvent::Output(chunk)) = event.event else {
+            panic!("output chunk");
+        };
+        assert_eq!(chunk.channel, ConsoleChannel::Stdout as i32);
+        assert_eq!(chunk.data, b"hello\n");
+    }
 }
