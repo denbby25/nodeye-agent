@@ -10,7 +10,10 @@ use std::{
 };
 
 use nodeye_agent::protocol::{HostProcess, HostProcessPage, ProcessSort, ReadHostProcesses};
-use tokio::{sync::Mutex, task};
+use nodeye_monitoring::activity::PROCESS_LIMIT;
+use tokio::{sync::Mutex, task, time};
+
+use crate::repository::{ProcessReading, Repository, now_millis};
 
 const PAGE_SIZE: usize = 10;
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
@@ -90,7 +93,8 @@ impl Processes {
                 }
             };
             let proc = self.proc.clone();
-            let Ok(Ok(snapshot)) = task::spawn_blocking(move || sample(&proc, &first)).await else {
+            let Ok(Ok(snapshot)) = task::spawn_blocking(move || sample(&proc, &first, true)).await
+            else {
                 return response;
             };
             *cache = Some(snapshot);
@@ -156,6 +160,7 @@ impl Snapshot {
     }
 }
 
+#[derive(Default)]
 struct Baseline {
     total_ticks: Option<u64>,
     processes: HashMap<u32, (u64, u64)>,
@@ -175,7 +180,7 @@ fn baseline(proc: &Path) -> io::Result<Baseline> {
     })
 }
 
-fn sample(proc: &Path, first: &Baseline) -> io::Result<Snapshot> {
+fn sample(proc: &Path, first: &Baseline, sort_names: bool) -> io::Result<Snapshot> {
     let current_ticks = crate::host::read_cpu(proc).map(|(total, _)| total);
     let total_ticks = current_ticks
         .zip(first.total_ticks)
@@ -223,7 +228,11 @@ fn sample(proc: &Path, first: &Baseline) -> io::Result<Snapshot> {
     });
     Ok(Snapshot {
         sampled: Instant::now(),
-        names: name_order(&cpu),
+        names: if sort_names {
+            name_order(&cpu)
+        } else {
+            Vec::new()
+        },
         cpu,
         memory,
         baseline: Arc::new(Baseline {
@@ -231,6 +240,80 @@ fn sample(proc: &Path, first: &Baseline) -> io::Result<Snapshot> {
             processes,
         }),
     })
+}
+
+pub(crate) async fn record_peaks(proc: PathBuf, agent_boot: String, repository: Repository) {
+    let boot = tokio::fs::read_to_string(proc.join("sys/kernel/random/boot_id"))
+        .await
+        .ok()
+        .and_then(|value| uuid::Uuid::parse_str(value.trim()).ok())
+        .map_or(agent_boot, |value| value.to_string());
+    let mut ticks = time::interval(Duration::from_secs(10));
+    ticks.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut previous: Option<Arc<Baseline>> = None;
+    let mut failed = false;
+    loop {
+        ticks.tick().await;
+        let proc = proc.clone();
+        let result = task::spawn_blocking(move || {
+            let first = previous.unwrap_or_default();
+            let snapshot = sample(&proc, &first, false)?;
+            Ok::<_, io::Error>((snapshot.peaks(), snapshot.baseline))
+        })
+        .await;
+        let error = match result {
+            Ok(Ok((peaks, baseline))) => {
+                previous = Some(baseline);
+                repository
+                    .store_process_peaks(&boot, now_millis(), &peaks)
+                    .await
+                    .err()
+                    .map(|error| error.to_string())
+            }
+            Ok(Err(error)) => {
+                previous = None;
+                Some(error.to_string())
+            }
+            Err(error) => {
+                previous = None;
+                Some(error.to_string())
+            }
+        };
+        if !failed && let Some(error) = &error {
+            log::warn!("Could not record host process samples: {error}");
+        }
+        failed = error.is_some();
+    }
+}
+
+impl Snapshot {
+    fn peaks(&self) -> Vec<ProcessReading> {
+        let mut rows = Vec::with_capacity(2 * PROCESS_LIMIT);
+        for sample in self.cpu.iter().take(PROCESS_LIMIT) {
+            if let Some(value) = sample.row.cpu_percent.filter(|value| *value > 0.0) {
+                rows.push(sample.reading(ProcessSort::Cpu, value));
+            }
+        }
+        for index in self.memory.iter().take(PROCESS_LIMIT) {
+            let sample = &self.cpu[*index];
+            if let Some(value) = sample.row.memory_bytes.filter(|value| *value > 0) {
+                rows.push(sample.reading(ProcessSort::Memory, value as f64));
+            }
+        }
+        rows
+    }
+}
+
+impl ProcessSample {
+    fn reading(&self, metric: ProcessSort, value: f64) -> ProcessReading {
+        ProcessReading {
+            metric,
+            value,
+            started: self.started,
+            pid: self.row.pid,
+            name: self.row.name.clone(),
+        }
+    }
 }
 
 fn name_order(rows: &[ProcessSample]) -> Vec<usize> {

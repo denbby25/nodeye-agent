@@ -11,7 +11,7 @@ On native Linux, copy [agent.example.toml](../agent.example.toml) to `agent.toml
 | `server_ca_file` | `NODEYE_AGENT_SERVER_CA_FILE` | PEM file containing the additional CA used to verify the server. |
 | `docker_socket` | `NODEYE_AGENT_DOCKER_SOCKET` | Docker socket path. Defaults to `/var/run/docker.sock`. |
 | `host_proc` | `NODEYE_AGENT_HOST_PROC` | Host procfs path. Defaults to `/proc` locally and `/host/proc` in Docker. |
-| `host_sys` | `NODEYE_AGENT_HOST_SYS` | Host sysfs path for NIC link speeds. Defaults to `/sys` locally and `/host/sys` in Docker. |
+| `host_sys` | `NODEYE_AGENT_HOST_SYS` | Host sysfs path for NIC link speeds, temperatures, and GPU metrics. Defaults to `/sys` locally and `/host/sys` in Docker. Mount the whole sysfs tree read-only so class links can resolve to their device files. |
 | `monitor_host_network` | `NODEYE_AGENT_MONITOR_HOST_NETWORK` | Host interface counters and throughput. Defaults to `true`. Use host networking in Docker to collect host counters. Interface addresses are always reported. |
 | `host_root` | `NODEYE_AGENT_HOST_ROOT` | Agent-visible mount of the host root used for disk discovery. Defaults to `/host` in Docker, with support for the previous `/host/root` bind. Native Linux uses `/` by default. |
 | `storage_paths` | `NODEYE_AGENT_STORAGE_PATHS` | Override automatic disk discovery with agent-visible filesystem paths. The environment form is comma-separated. An empty list disables disk collection. |

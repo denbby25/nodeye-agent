@@ -1,4 +1,4 @@
-mod processes;
+pub(crate) mod processes;
 mod telemetry;
 
 use processes::Processes;
@@ -75,6 +75,7 @@ pub async fn run(
     let mut capabilities = vec![
         Capability::HostMetrics,
         Capability::HostProcesses,
+        Capability::ActivityHistory,
         Capability::HostProcessNameSort,
         Capability::HostFilesystems,
         Capability::DockerMetrics,
@@ -301,6 +302,7 @@ async fn drive(
     } = services;
     let processes = Processes::new(host_proc);
     let mut process_reads = tokio::task::JoinSet::new();
+    let mut activity = tokio::task::JoinSet::new();
     let mut latest = telemetry.updated.subscribe();
     let mut heartbeat = time::interval(Duration::from_secs(1));
     heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -395,6 +397,23 @@ async fn drive(
                             }))?;
                         }
                     }
+                    Some(server_frame::Payload::ReadActivityHistory(request)) => {
+                        while activity.try_join_next().is_some() {}
+                        if activity.is_empty() {
+                            let repository = repository.clone();
+                            let sender = sender.clone();
+                            activity.spawn(async move {
+                                let response = repository.read_activity(request).await;
+                                let _ = time::timeout(Duration::from_secs(2), sender.send(AgentFrame {
+                                    payload: Some(Payload::ActivityHistory(response)),
+                                })).await;
+                            });
+                        } else {
+                            queue(sender, Payload::ActivityHistory(wire::ActivityHistory {
+                                request_id: request.request_id, result: None,
+                            }))?;
+                        }
+                    }
                     Some(server_frame::Payload::ReadMetricHistory(request)) => {
                         while history.try_join_next().is_some() {}
                         if history.is_empty() {
@@ -412,6 +431,7 @@ async fn drive(
             }
             _ = latest.changed() => {},
             _ = process_reads.join_next(), if !process_reads.is_empty() => {},
+            _ = activity.join_next(), if !activity.is_empty() => {},
             _ = history.join_next(), if !history.is_empty() => {},
             _ = operation_watches.join_next(), if !operation_watches.is_empty() => {},
             _ = image_checks.join_next(), if !image_checks.is_empty() => {},
@@ -572,6 +592,11 @@ mod tests {
                             used_bytes: 128,
                             capacity_bytes: 2048,
                         }),
+                        temperatures: vec![wire::TemperatureSensor {
+                            id: "cpu".into(),
+                            name: "CPU".into(),
+                            celsius: 52.5,
+                        }],
                         ..Default::default()
                     }),
                     containers: vec![wire::ContainerMetrics {
@@ -580,6 +605,10 @@ mod tests {
                         memory: Some(wire::MemoryMetrics {
                             used_bytes: 64,
                             capacity_bytes: 1024,
+                        }),
+                        disk_io: Some(wire::DiskRates {
+                            read_bytes_per_second: 0.0,
+                            write_bytes_per_second: 1024.0,
                         }),
                         ..Default::default()
                     }],
@@ -627,12 +656,15 @@ mod tests {
                 Payload::MetricHistory(chunk) => {
                     let sample = chunk.sample.unwrap();
                     assert!(sample.boot_id.is_empty());
-                    let swap = sample.host.unwrap().swap.unwrap();
+                    let host = sample.host.unwrap();
+                    let swap = host.swap.unwrap();
                     assert_eq!((swap.used_bytes, swap.capacity_bytes), (128, 2048));
+                    assert_eq!(host.temperatures[0].celsius, 52.5);
                     let container = &sample.containers[0];
                     assert_eq!(container.cpu_percent, Some(275.0));
                     assert_eq!(container.memory.as_ref().unwrap().used_bytes, 64);
                     assert_eq!(container.memory.as_ref().unwrap().capacity_bytes, 0);
+                    assert_eq!(container.disk_io.unwrap().write_bytes_per_second, 1024.0);
                     count += 1;
                 }
                 _ => panic!("Unexpected outbound frame"),

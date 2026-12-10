@@ -5,6 +5,8 @@
 !Cargo.lock
 !build.rs
 !src/*.rs
+!src/gpu/nvidia.rs
+!src/repository/activity.rs
 !src/session/*.rs
 !src/uptime/*.rs
 !src/uptime/checks/*.rs

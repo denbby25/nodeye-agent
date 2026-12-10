@@ -1,3 +1,6 @@
+mod activity;
+pub(crate) use activity::ProcessReading;
+
 use std::{collections::VecDeque, io, path::Path, time::Duration};
 
 use nodeye_agent::protocol::{DockerPruneResult, MetricBatch};
@@ -189,7 +192,7 @@ async fn prune(connection: &mut SqliteConnection, cutoff: i64) -> Result<u64, sq
     Ok(result.rows_affected())
 }
 
-fn now_millis() -> i64 {
+pub(crate) fn now_millis() -> i64 {
     timestamp_millis(&Timestamp::from(std::time::SystemTime::now()))
 }
 

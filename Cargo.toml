@@ -55,3 +55,6 @@ tonic = { version = "0.14", features = ["tls-ring", "tls-webpki-roots"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 x509-parser = "0.18"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nvml-wrapper = "0.13.0"

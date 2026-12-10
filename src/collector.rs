@@ -10,8 +10,13 @@ use prost_types::Timestamp;
 use tokio::time::{self, Instant, MissedTickBehavior};
 
 use crate::{
-    config::Config, docker::DockerSampler, host::HostSampler, repository::Repository,
-    session::Telemetry,
+    config::Config,
+    docker::DockerSampler,
+    gpu::GpuSampler,
+    host::HostSampler,
+    repository::Repository,
+    sensors::TemperatureSampler,
+    session::{Telemetry, processes::record_peaks},
 };
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -25,7 +30,19 @@ pub(crate) async fn run(
     shutdown: impl Future<Output = io::Result<()>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut host = HostSampler::new(config);
-    let mut docker = DockerSampler::new(config, telemetry.inventory_changed.clone());
+    let mut temperatures = TemperatureSampler::new(config.host_sys.clone());
+    let mut gpus = GpuSampler::new(config.host_sys.clone());
+    let mut docker = DockerSampler::new(
+        config,
+        telemetry.inventory_changed.clone(),
+        repository.clone(),
+    );
+
+    let process_history = tokio::spawn(record_peaks(
+        config.host_proc.clone(),
+        telemetry.boot.clone(),
+        repository.clone(),
+    ));
 
     let mut sequence = 0;
     let start = Instant::now();
@@ -67,8 +84,12 @@ pub(crate) async fn run(
                 sequence += 1;
                 let observed_at = Timestamp::from(SystemTime::now());
                 let deadline = Instant::now() + config.poll_timeout();
-                let (host_metrics, (inventory, containers)) =
-                    tokio::join!(host.poll(deadline), docker.poll(deadline, observed_at));
+                let (host_metrics, (inventory, containers), readings, gpu_readings) = tokio::join!(
+                    host.poll(deadline),
+                    docker.poll(deadline, observed_at),
+                    temperatures.poll(deadline),
+                    gpus.poll(deadline),
+                );
                 let docker_inventory_available = inventory.is_some();
                 if pending.len() == MAX_BUFFERED_SAMPLES {
                     pending.pop_front();
@@ -78,7 +99,11 @@ pub(crate) async fn run(
                     boot_id: telemetry.boot.clone(),
                     sequence,
                     observed_at: Some(observed_at),
-                    host: host_metrics,
+                    host: host_metrics.map(|mut metrics| {
+                        metrics.temperatures = readings;
+                        metrics.gpus = gpu_readings;
+                        metrics
+                    }),
                     containers,
                     docker_inventory_available,
                 };
@@ -88,6 +113,8 @@ pub(crate) async fn run(
         }
     };
 
+    process_history.abort();
+    let _ = process_history.await;
     if dropped > 0 {
         log::warn!("Dropped {dropped} metric samples while SQLite writes were unavailable");
     }
