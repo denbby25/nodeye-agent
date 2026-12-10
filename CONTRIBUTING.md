@@ -24,3 +24,5 @@ git push origin refs/tags/v1.0.1
 ```
 
 GitHub Actions uses its built-in `GITHUB_TOKEN` to publish `ghcr.io/denbby25/nodeye-agent` for Linux AMD64 and ARM64. Each successful release publishes its numbered tag, such as `1.0.1`, and updates `latest` to the same image. After the first publish, set the package visibility to **Public** in [GitHub package settings](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility) to enable anonymous pulls.
+
+Agent wire bindings and uptime settings come from the shared `nodeye-monitoring` crate. The canonical contract lives at `proto/nodeye/agent/v1/agent.proto` in that checkout. To develop both crates together, set `paths = ["nodeye-monitoring"]` in their common parent’s `.cargo/config.toml`.

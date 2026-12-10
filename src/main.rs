@@ -14,7 +14,7 @@ mod repository;
 mod session;
 mod storage;
 mod uptime;
-mod uptime_settings;
+use nodeye_monitoring::uptime_settings;
 
 use std::{env, error::Error, process::ExitCode, time::Duration};
 

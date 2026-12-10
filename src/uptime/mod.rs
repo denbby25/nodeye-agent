@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use crate::{
     config::Config,
-    uptime_settings::{Kind, MAX_MONITORS, MAX_SETTINGS_BYTES, Settings},
+    uptime_settings::{INTERVAL_SECONDS, Kind, MAX_MONITORS, MAX_SETTINGS_BYTES, Settings},
 };
 
 const MAX_BUFFER: usize = 512;
@@ -242,7 +242,7 @@ impl Uptime {
         let mut push = self.push.lock().expect("uptime push monitors");
         for definition in definitions {
             if definition.settings_json.len() > MAX_SETTINGS_BYTES
-                || !(10..=3600).contains(&definition.interval_seconds)
+                || !INTERVAL_SECONDS.contains(&definition.interval_seconds)
             {
                 continue;
             }

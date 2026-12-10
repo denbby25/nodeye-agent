@@ -28,6 +28,7 @@ log = "0.4"
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "tokio1-rustls-tls", "ring", "webpki-roots"] }
 md-5 = "0.10"
 mongodb = { version = "3.10", features = ["redact-errors"] }
+nodeye-monitoring = { git = "https://github.com/denbby25/nodeye-monitoring.git", branch = "main" }
 nix = { version = "0.30", features = ["net"] }
 percent-encoding = "2"
 prost = "0.14"
@@ -51,12 +52,6 @@ tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 toml = "0.9"
 tonic = { version = "0.14", features = ["tls-ring", "tls-webpki-roots"] }
-tonic-prost = "0.14"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 x509-parser = "0.18"
-
-[build-dependencies]
-prost-build = "0.14"
-protoc-bin-vendored = "3"
-tonic-prost-build = "0.14"
