@@ -227,11 +227,7 @@ impl RemoteDocker {
             let _permit = permit;
             let id = request.operation_id.clone();
             log::info!("Started Docker operation {id}");
-            let mut reporter = Reporter {
-                id: &id,
-                sender: &sender,
-                sequence: 0,
-            };
+            let mut reporter = Reporter::new(&id, &sender);
             let outcome = service.perform(request, &mut reporter).await;
             let code = outcome.error.as_ref().map(|error| error.code());
             match outcome.outcome() {
@@ -519,15 +515,15 @@ impl RemoteDocker {
             };
         }
         if recreate {
-            return match time::timeout_at(
+            return recreate::run(
+                &client,
+                target,
+                current,
+                request.automatic,
+                reporter,
                 expires,
-                recreate::run(&client, target, current, request.automatic, reporter),
             )
-            .await
-            {
-                Ok(outcome) => outcome,
-                Err(_) => unknown(),
-            };
+            .await;
         }
         if action == ContainerAction::Remove {
             return time::timeout_at(
@@ -709,7 +705,15 @@ pub(crate) struct Reporter<'a> {
     sequence: u64,
 }
 
-impl Reporter<'_> {
+impl<'a> Reporter<'a> {
+    pub(crate) fn new(id: &'a str, sender: &'a mpsc::Sender<AgentFrame>) -> Self {
+        Self {
+            id,
+            sender,
+            sequence: 0,
+        }
+    }
+
     pub fn step(&mut self, phase: OperationPhase, message: &str) {
         self.sequence += 1;
         let _ = self.sender.try_send(AgentFrame {
@@ -935,11 +939,7 @@ mod tests {
     #[tokio::test]
     async fn reporter_output_sends_a_console_chunk() {
         let (sender, mut receiver) = mpsc::channel(4);
-        let mut reporter = Reporter {
-            id: "op",
-            sender: &sender,
-            sequence: 0,
-        };
+        let mut reporter = Reporter::new("op", &sender);
         reporter.output("hello\n");
         let frame = receiver.recv().await.expect("frame");
         let Some(Payload::Operation(event)) = frame.payload else {

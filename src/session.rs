@@ -33,6 +33,7 @@ use uuid::Uuid;
 use crate::{config::Config, remote_docker::RemoteDocker, repository::Repository, uptime::Uptime};
 
 const HISTORY_SEND_TIMEOUT: Duration = Duration::from_secs(12);
+const HISTORY_READ_BUCKETS: i64 = 16;
 
 struct Services<'a> {
     remote: Arc<RemoteDocker>,
@@ -464,35 +465,44 @@ async fn send_history(
         && bounds.is_some_and(|span| span > 0 && span <= 30 * 86_400_000 && span <= step * 120);
     let complete = valid
         && time::timeout(HISTORY_SEND_TIMEOUT, async {
-            let rows = repository
-                .history(request.start_millis, request.end_millis, step)
-                .await
-                .map_err(|error| {
-                    log::warn!("Metric history request {id} could not read SQLite: {error}");
-                })
-                .ok()?;
-            for row in rows {
-                let sample = MetricBatch::decode(row.as_slice()).ok()?;
-                let slot = (observed_millis(&sample)? - request.start_millis) / step;
-                samples.entry(slot).or_insert(sample);
-            }
-            for mut sample in samples.into_values() {
-                compact_history_sample(&mut sample, fields);
-                let chunk = wire::MetricHistoryChunk {
-                    request_id: id.clone(),
-                    sample: Some(sample),
-                    done: false,
-                    failed: false,
-                };
-                if chunk.encoded_len() > 512 * 1024 - 16 {
-                    return None;
-                }
-                sender
-                    .send(AgentFrame {
-                        payload: Some(Payload::MetricHistory(chunk)),
-                    })
+            let mut start = request.start_millis;
+            while start < request.end_millis {
+                // Release SQLite before sending so network backpressure cannot block sampling.
+                let end = start + (request.end_millis - start).min(step * HISTORY_READ_BUCKETS);
+                let rows = repository
+                    .history(start, end, step)
                     .await
+                    .map_err(|error| {
+                        log::warn!("Metric history request {id} could not read SQLite: {error}");
+                    })
                     .ok()?;
+                let next_slot = (end - request.start_millis + step - 1) / step;
+                let later = samples.split_off(&next_slot);
+                let mut page = std::mem::replace(&mut samples, later);
+                for row in rows {
+                    let sample = MetricBatch::decode(row.as_slice()).ok()?;
+                    let slot = (observed_millis(&sample)? - request.start_millis) / step;
+                    page.entry(slot).or_insert(sample);
+                }
+                for mut sample in page.into_values() {
+                    compact_history_sample(&mut sample, fields);
+                    let chunk = wire::MetricHistoryChunk {
+                        request_id: id.clone(),
+                        sample: Some(sample),
+                        done: false,
+                        failed: false,
+                    };
+                    if chunk.encoded_len() > 512 * 1024 - 16 {
+                        return None;
+                    }
+                    sender
+                        .send(AgentFrame {
+                            payload: Some(Payload::MetricHistory(chunk)),
+                        })
+                        .await
+                        .ok()?;
+                }
+                start = end;
             }
             Some(())
         })
@@ -577,6 +587,8 @@ fn queue(sender: &mpsc::Sender<AgentFrame>, payload: Payload) -> Result<(), Stat
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
     use super::*;
 
     #[test]
@@ -617,50 +629,58 @@ mod tests {
     async fn history_backpressure_keeps_heartbeats_moving() -> Result<(), Box<dyn Error>> {
         let (sender, history_sender, mut stream) = outbound_frames();
         let repository = Repository::open(Path::new(":memory:"), 30).await?;
-        let start = 30_000_i64;
-        let samples = (0..120)
-            .map(|slot| {
-                let sample = MetricBatch {
-                    boot_id: "live-only-id".into(),
-                    sequence: slot as u64 + 1,
-                    observed_at: Some(Timestamp {
-                        seconds: (slot + 1) * 30,
-                        nanos: 0,
+        let start = Timestamp::from(SystemTime::now()).seconds - 3_600;
+        let stored = (0..120)
+            .map(|slot| MetricBatch {
+                boot_id: "live-only-id".into(),
+                sequence: slot as u64 + 1,
+                observed_at: Some(Timestamp {
+                    seconds: start + slot * 30,
+                    nanos: 0,
+                }),
+                host: Some(wire::HostMetrics {
+                    swap: Some(wire::MemoryMetrics {
+                        used_bytes: 128,
+                        capacity_bytes: 2048,
                     }),
-                    host: Some(wire::HostMetrics {
-                        swap: Some(wire::MemoryMetrics {
-                            used_bytes: 128,
-                            capacity_bytes: 2048,
-                        }),
-                        temperatures: vec![wire::TemperatureSensor {
-                            id: "cpu".into(),
-                            name: "CPU".into(),
-                            celsius: 52.5,
-                        }],
-                        ..Default::default()
-                    }),
-                    containers: vec![wire::ContainerMetrics {
-                        docker_id: "docker-id".into(),
-                        cpu_percent: Some(275.0),
-                        memory: Some(wire::MemoryMetrics {
-                            used_bytes: 64,
-                            capacity_bytes: 1024,
-                        }),
-                        disk_io: Some(wire::DiskRates {
-                            read_bytes_per_second: 0.0,
-                            write_bytes_per_second: 1024.0,
-                        }),
-                        ..Default::default()
+                    temperatures: vec![wire::TemperatureSensor {
+                        id: "cpu".into(),
+                        name: "CPU".into(),
+                        celsius: 52.5,
                     }],
                     ..Default::default()
-                };
-                (slot, sample)
+                }),
+                containers: vec![wire::ContainerMetrics {
+                    docker_id: "docker-id".into(),
+                    cpu_percent: Some(275.0),
+                    memory: Some(wire::MemoryMetrics {
+                        used_bytes: 64,
+                        capacity_bytes: 1024,
+                    }),
+                    disk_io: Some(wire::DiskRates {
+                        read_bytes_per_second: 0.0,
+                        write_bytes_per_second: 1024.0,
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
             })
-            .collect();
+            .collect::<VecDeque<_>>();
+        let mut tail = stored.back().unwrap().clone();
+        tail.host
+            .as_mut()
+            .unwrap()
+            .swap
+            .as_mut()
+            .unwrap()
+            .used_bytes = 256;
+        // Confirm the live tail still wins when the last bucket also exists on disk.
+        repository.store(&stored).await?;
+        let samples = BTreeMap::from([(119, tail)]);
         let request = wire::ReadMetricHistory {
             request_id: Uuid::new_v4().to_string(),
-            start_millis: start,
-            end_millis: start + 120 * 30_000,
+            start_millis: start * 1_000,
+            end_millis: start * 1_000 + 120 * 30_000,
             step_seconds: 30,
             ..Default::default()
         };
@@ -697,9 +717,11 @@ mod tests {
                 Payload::MetricHistory(chunk) => {
                     let sample = chunk.sample.unwrap();
                     assert!(sample.boot_id.is_empty());
+                    assert_eq!(sample.observed_at.unwrap().seconds, start + count * 30);
                     let host = sample.host.unwrap();
                     let swap = host.swap.unwrap();
-                    assert_eq!((swap.used_bytes, swap.capacity_bytes), (128, 2048));
+                    assert_eq!(swap.used_bytes, if count == 119 { 256 } else { 128 });
+                    assert_eq!(swap.capacity_bytes, 2048);
                     assert_eq!(host.temperatures[0].celsius, 52.5);
                     let container = &sample.containers[0];
                     assert_eq!(container.cpu_percent, Some(275.0));
