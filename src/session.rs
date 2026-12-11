@@ -19,6 +19,7 @@ use nodeye_agent::protocol::{
     self as wire, AgentFrame, AgentHello, Capability, Heartbeat, MetricBatch, agent_frame::Payload,
     agent_gateway_client::AgentGatewayClient, server_frame,
 };
+use nodeye_monitoring::charts::MAX_PARALLEL_HISTORY_READS;
 use prost::Message;
 use prost_types::Timestamp;
 use tokio::{sync::mpsc, time};
@@ -86,6 +87,7 @@ pub async fn run(
         Capability::ContainerRemove,
         Capability::MetricHistory,
         Capability::MetricHistorySeries,
+        Capability::ParallelMetricHistory,
         Capability::DockerPrune,
         Capability::DockerPruneJournal,
         Capability::ImageUpdateCheck,
@@ -314,6 +316,7 @@ async fn drive(
     let mut acked = 0;
     let mut inventory = 0;
     let mut history = tokio::task::JoinSet::new();
+    let mut parallel_history = false;
     let mut operation_watches = tokio::task::JoinSet::new();
     let mut image_checks = tokio::task::JoinSet::new();
     let mut uptime_sent = 0;
@@ -418,11 +421,14 @@ async fn drive(
                     }
                     Some(server_frame::Payload::ReadMetricHistory(request)) => {
                         while history.try_join_next().is_some() {}
-                        if history.is_empty() {
+                        let parallel = request.fields() == wire::MetricHistoryFields::Host
+                            && request.series() != wire::MetricHistorySeries::Unspecified;
+                        if history.is_empty() || (parallel && parallel_history && history.len() < MAX_PARALLEL_HISTORY_READS) {
+                            parallel_history = parallel;
                             let tail = telemetry.history_tail(&request);
                             history.spawn(send_history(repository.clone(), history_sender.clone(), request, tail));
                         } else {
-                            log::debug!("Rejected metric history request while another was active");
+                            log::debug!("Rejected metric history request because its concurrency limit was reached");
                             queue(sender, Payload::MetricHistory(wire::MetricHistoryChunk {
                                 request_id: request.request_id, failed: true, done: true, sample: None,
                             }))?;
