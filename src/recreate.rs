@@ -261,12 +261,22 @@ fn replacement_config(current: &ContainerInspectResponse) -> Option<ContainerCre
     }
     let mut body: ContainerCreateBody =
         serde_json::from_value(serde_json::to_value(config).ok()?).ok()?;
-    for mount in current
+    // Bollard decodes these Docker object keys into vectors in hash map order.
+    for entries in [&mut body.exposed_ports, &mut body.volumes]
+        .into_iter()
+        .flatten()
+    {
+        entries.sort_unstable();
+    }
+    let mut volume_mounts: Vec<_> = current
         .mounts
         .iter()
         .flatten()
         .filter(|mount| mount.typ == Some(MountPointTypeEnum::VOLUME))
-    {
+        .collect();
+    // Docker can list mounts in different orders. Keep generated bindings stable.
+    volume_mounts.sort_unstable_by_key(|&mount| mount.destination.as_deref());
+    for mount in volume_mounts {
         let destination = mount.destination.as_deref()?;
         let volume = mount.name.as_deref()?;
         if let Some(spec) = host
@@ -549,6 +559,41 @@ mod tests {
         assert_eq!(restored.name, "/service");
         assert!(restored.original_running);
         assert_eq!(restored.replacement_removed, !block_create);
+    }
+
+    #[test]
+    fn replacement_config_is_stable_across_inspections() {
+        let inspect = json!({
+            "Config": {
+                "Image": "example:latest",
+                "ExposedPorts": {"443/tcp": {}, "53/udp": {}, "80/tcp": {}},
+                "Volumes": {"/logs": {}, "/cache": {}}
+            },
+            "HostConfig": {"Binds": ["settings:/settings:ro"]},
+            "Mounts": [
+                {"Type": "volume", "Name": "log-data", "Destination": "/logs", "RW": true},
+                {"Type": "volume", "Name": "cache-data", "Destination": "/cache", "RW": false}
+            ]
+        });
+        let first: ContainerInspectResponse = serde_json::from_value(inspect.clone()).unwrap();
+        let mut second: ContainerInspectResponse = serde_json::from_value(inspect).unwrap();
+        second.mounts.as_mut().unwrap().reverse();
+
+        let body = replacement_config(&first).unwrap();
+        assert!(replacement_config(&second).as_ref() == Some(&body));
+        assert_eq!(body.exposed_ports.unwrap(), ["443/tcp", "53/udp", "80/tcp"]);
+        assert_eq!(body.volumes.unwrap(), ["/cache", "/logs"]);
+        assert_eq!(
+            body.host_config.unwrap().binds.unwrap(),
+            [
+                "settings:/settings:ro",
+                "cache-data:/cache:ro",
+                "log-data:/logs:rw"
+            ]
+        );
+
+        second.mounts.as_mut().unwrap()[0].rw = Some(true);
+        assert!(replacement_config(&first) != replacement_config(&second));
     }
 
     #[tokio::test]
