@@ -85,6 +85,7 @@ pub async fn run(
         Capability::ContainerRecreate,
         Capability::ContainerRemove,
         Capability::MetricHistory,
+        Capability::MetricHistorySeries,
         Capability::DockerPrune,
         Capability::DockerPruneJournal,
         Capability::ImageUpdateCheck,
@@ -456,6 +457,7 @@ async fn send_history(
     mut samples: BTreeMap<i64, MetricBatch>,
 ) {
     let fields = request.fields();
+    let series = request.series();
     let id = request.request_id;
     let step = i64::from(request.step_seconds) * 1_000;
     let bounds = request.end_millis.checked_sub(request.start_millis);
@@ -485,6 +487,7 @@ async fn send_history(
                     page.entry(slot).or_insert(sample);
                 }
                 for mut sample in page.into_values() {
+                    series.retain(&mut sample, request.gpu_id.as_deref());
                     compact_history_sample(&mut sample, fields);
                     let chunk = wire::MetricHistoryChunk {
                         request_id: id.clone(),
@@ -590,6 +593,10 @@ mod tests {
     use std::collections::VecDeque;
 
     use super::*;
+    use nodeye_monitoring::{
+        charts::{Fields, Selection, Series, Window},
+        gateway::Gateway,
+    };
 
     #[test]
     fn chart_history_sends_only_the_requested_metric_fields() {
@@ -623,6 +630,114 @@ mod tests {
         assert!(docker.host.is_none());
         assert_eq!(docker.containers.len(), 500);
         assert_eq!(docker.containers[0].host_cpu_percent, Some(5.0));
+    }
+
+    #[tokio::test]
+    async fn chart_history_completes_cpu_before_opening_memory() -> Result<(), Box<dyn Error>> {
+        let repository = Repository::open(Path::new(":memory:"), 30).await?;
+        let start = Timestamp::from(SystemTime::now()).seconds - 3_600;
+        let sample_count = 120;
+        let stored = (0..sample_count)
+            .map(|slot| MetricBatch {
+                observed_at: Some(Timestamp {
+                    seconds: start + slot * 30,
+                    nanos: 0,
+                }),
+                host: Some(wire::HostMetrics {
+                    cpu_percent: Some(25.0),
+                    memory: Some(wire::MemoryMetrics {
+                        used_bytes: 64,
+                        capacity_bytes: 128,
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .collect();
+        repository.store(&stored).await?;
+
+        let gateway = Gateway::default();
+        let agent = Uuid::new_v4();
+        let (commands, mut incoming) = mpsc::channel(1);
+        let (cancel, _cancelled) = tokio::sync::watch::channel(false);
+        gateway.register(
+            agent,
+            &AgentHello {
+                capabilities: vec![
+                    Capability::MetricHistory.into(),
+                    Capability::MetricHistorySeries.into(),
+                ],
+                ..Default::default()
+            },
+            commands,
+            cancel,
+            Arc::default(),
+        )?;
+        let window = Window {
+            start: start * 1_000,
+            end: (start + sample_count * 30) * 1_000,
+            step: 30,
+        };
+        let history = |series| {
+            gateway.history(
+                agent,
+                &window,
+                None,
+                Fields::Host,
+                None,
+                Some(Selection {
+                    series,
+                    gpu_id: None,
+                }),
+            )
+        };
+
+        for series in [Series::Cpu, Series::Memory] {
+            let agent_peer = async {
+                let request = incoming.recv().await.unwrap().unwrap();
+                let Some(server_frame::Payload::ReadMetricHistory(request)) = request.payload
+                else {
+                    panic!("expected a history command");
+                };
+                assert_eq!(request.series(), series);
+                assert_eq!(
+                    (request.start_millis, request.end_millis),
+                    (window.start, window.end)
+                );
+                if series == Series::Cpu {
+                    let busy = history(Series::Memory).await.unwrap_err();
+                    assert_eq!(busy.1, "history_busy");
+                    assert!(incoming.try_recv().is_err());
+                }
+
+                let (sender, mut outgoing) = mpsc::channel(4);
+                let relay = async {
+                    while let Some(AgentFrame {
+                        payload: Some(Payload::MetricHistory(chunk)),
+                    }) = outgoing.recv().await
+                    {
+                        let (_, reply) = gateway.history_sender(agent, &chunk).unwrap();
+                        reply.send(chunk).await.unwrap();
+                    }
+                };
+                tokio::join!(
+                    send_history(repository.clone(), sender, request, BTreeMap::new()),
+                    relay
+                );
+            };
+            let (frames, ()) = time::timeout(Duration::from_secs(5), async {
+                tokio::join!(history(series), agent_peer)
+            })
+            .await?;
+            let frames = frames.unwrap();
+            assert_eq!(frames.len(), sample_count as usize);
+            assert!(frames.iter().all(|frame| match series {
+                Series::Cpu => frame["cpu"] == 25.0 && frame.get("memory").is_none(),
+                Series::Memory => frame["memory"]["used"] == 64 && frame.get("cpu").is_none(),
+                _ => unreachable!("host charts exercised by this test"),
+            }));
+        }
+        Ok(())
     }
 
     #[tokio::test]
