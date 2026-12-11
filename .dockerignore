@@ -6,6 +6,7 @@
 !build.rs
 !src/*.rs
 !src/gpu/nvidia.rs
+!src/recreate/worker.rs
 !src/repository/activity.rs
 !src/session/*.rs
 !src/uptime/*.rs

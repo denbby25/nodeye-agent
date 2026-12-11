@@ -10,6 +10,8 @@ The server acknowledges the highest contiguous sequence after committing it. A r
 
 Docker log tail and follow streams use the same connection, are bounded, and are scoped by exact container ID. The agent journals Docker container operations in SQLite and reports an unknown outcome when an interrupted operation cannot be confirmed.
 
+When the agent runs in Docker, it pulls the configured image and starts a detached worker from its current image. The worker uses the local Docker socket and the agent's mounted SQLite directory to replace the container, recover the original on failure, and record the result. Docker automatically removes the worker after it exits. The same flow supports updating the agent itself. Keep the agent database on a writable bind mount or Docker volume and bind-mount the Docker socket. Stop and Remove are unavailable for Nodeye agent containers. Native agents can recreate managed containers directly.
+
 Docker prune requests also use a local SQLite journal. An agent that reconnects can return a previously recorded result by request ID. A result lookup only reads the journal. Prune journal entries expire after seven days.
 
 Agent diagnostics use the time zone from the server's **Settings → General**. The agent starts in UTC and retains the last received time zone while reconnecting. Set `TZ` to an IANA name such as `Asia/Manila` to override the server time zone for this agent. Logs go to stderr and default to `INFO`, including Docker operations and telemetry gaps. Set `NODEYE_LOG_LEVEL=debug` in the agent environment for metric history, image checks, and Docker log-stream diagnostics. Use `docker compose logs -f agent` to follow the service.
@@ -18,7 +20,7 @@ Connection retries identify whether the failure happened during connect, `OpenSe
 
 ## Uptime monitoring
 
-Choose an agent for each monitor in the server console. HTTP, DNS, and other checks use that agent's network and DNS. An agent keeps running its latest assignments during a connection interruption and can replay up to 512 results from the current process after reconnecting. Monitor results and alerts are stored in the server's SQLite files.
+Choose an agent for each monitor in the server console. HTTP, DNS, and other checks use that agent's network and DNS. An agent keeps running its latest assignments during a connection interruption and can replay up to 512 unacknowledged results after reconnecting. During a graceful shutdown, it saves those results beside its SQLite database and restores them at startup for the same enrollment. Monitor results and alerts are stored in the server's SQLite files.
 
 Monitor groups summarize active checks on the same agent. A group reports Down when any active member is down, Pending while member results are incomplete, and Up when all active members are up.
 

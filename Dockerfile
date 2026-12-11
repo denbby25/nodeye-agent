@@ -11,4 +11,5 @@ COPY --from=build /build/target/release/nodeye-agent /usr/local/bin/nodeye-agent
 COPY LICENSE /usr/share/doc/nodeye-agent/
 COPY docker/agent.toml /etc/nodeye/agent.toml
 ENV NODEYE_AGENT_CONFIG=/etc/nodeye/agent.toml
+LABEL io.nodeye.agent=true
 ENTRYPOINT ["/usr/local/bin/nodeye-agent"]

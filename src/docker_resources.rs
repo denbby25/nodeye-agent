@@ -6,10 +6,11 @@ use std::{
 
 use bollard::{
     ClientVersion, Docker,
-    models::{IpamConfig, Network},
+    errors::Error,
+    models::{ContainerSummaryStateEnum, IpamConfig, Network},
     query_parameters::{
-        ListImagesOptions, ListVolumesOptions, PruneBuildOptions, PruneImagesOptions,
-        PruneVolumesOptions,
+        ListContainersOptions, ListImagesOptions, ListVolumesOptions, PruneBuildOptions,
+        PruneImagesOptions, PruneVolumesOptions,
     },
 };
 use http_body_util::{BodyExt, Empty, Limited};
@@ -23,7 +24,7 @@ use nodeye_agent::protocol::{
 use serde::{Deserialize, de::DeserializeOwned};
 use tokio::time::{self, Instant};
 
-use crate::image_updates::canonical_tag;
+use crate::{docker_identity, image_updates::canonical_tag};
 
 const LIST_LIMIT: usize = 250;
 pub const LIST_INTERVAL: Duration = Duration::from_secs(10);
@@ -512,10 +513,7 @@ async fn prune_resource(
     }
 
     Ok(match resource {
-        "containers" => {
-            let output = client.prune_containers(None).await?;
-            result(output.containers_deleted, output.space_reclaimed)
-        }
+        "containers" => prune_stopped_containers(client).await?,
         "networks" => {
             let output = client.prune_networks(None).await?;
             result(output.networks_deleted, None)
@@ -549,6 +547,71 @@ async fn prune_resource(
         }
         _ => unreachable!("prune resource selected internally"),
     })
+}
+
+async fn prune_stopped_containers(client: &Docker) -> Result<(bool, u64), Error> {
+    let candidates = client
+        .list_containers(Some(ListContainersOptions {
+            all: true,
+            size: true,
+            filters: Some(HashMap::from([(
+                "status".into(),
+                ["created", "exited", "dead"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            )])),
+            ..Default::default()
+        }))
+        .await?;
+    let mut removed = false;
+    let mut bytes: u64 = 0;
+    // The prune endpoint cannot exclude legacy agent containers by exact ID.
+    for container in candidates {
+        let Some(id) = container.id else { continue };
+        if !matches!(
+            container.state,
+            Some(
+                ContainerSummaryStateEnum::CREATED
+                    | ContainerSummaryStateEnum::EXITED
+                    | ContainerSummaryStateEnum::DEAD
+            )
+        ) {
+            continue;
+        }
+        let current = match client.inspect_container(&id, None).await {
+            Ok(current) => current,
+            Err(Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => continue,
+            Err(error) => return Err(error),
+        };
+        if docker_identity::inspected_agent(&current)
+            || docker_identity::is_worker(
+                current
+                    .config
+                    .as_ref()
+                    .and_then(|config| config.labels.as_ref()),
+            )
+        {
+            continue;
+        }
+        match client.remove_container(&id, None).await {
+            Ok(()) => {
+                removed = true;
+                bytes = bytes.saturating_add(
+                    u64::try_from(container.size_rw.unwrap_or_default()).unwrap_or_default(),
+                );
+            }
+            // A concurrent start or remove took ownership of this container.
+            Err(Error::DockerResponseServerError {
+                status_code: 404 | 409,
+                ..
+            }) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok((removed, bytes))
 }
 
 #[cfg(test)]

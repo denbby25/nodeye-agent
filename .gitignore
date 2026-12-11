@@ -22,12 +22,14 @@
 !/docker/agent.toml
 !/src/
 !/src/gpu/
+!/src/recreate/
 !/src/repository/
 !/src/session/
 !/src/uptime/
 !/src/uptime/checks/
 !/src/*.rs
 !/src/gpu/nvidia.rs
+!/src/recreate/worker.rs
 !/src/repository/activity.rs
 !/src/session/*.rs
 !/src/uptime/*.rs

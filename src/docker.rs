@@ -27,7 +27,10 @@ use prost::Message;
 use prost_types::Timestamp;
 use tokio::task::JoinHandle;
 
-use crate::{config::Config, docker_resources, network::NetworkSample, repository::Repository};
+use crate::{
+    config::Config, docker_identity, docker_resources, network::NetworkSample,
+    repository::Repository,
+};
 
 const MAX_INVENTORY_PAYLOAD: usize = 512 * 1024 - 16;
 const EVENT_RETRY_INTERVAL: Duration = Duration::from_secs(5);
@@ -194,6 +197,7 @@ impl DockerSampler {
         if self.last_error.take().is_some() {
             log::info!("Docker inventory collection resumed");
         }
+        containers.retain(|item| !docker_identity::is_worker(item.labels.as_ref()));
         self.watch_events();
         if self.inventory_changed.swap(false, Ordering::Relaxed) {
             self.next_resources = tokio::time::Instant::now();
@@ -259,6 +263,7 @@ impl DockerSampler {
                         record.image_reference.clone_from(reference);
                     }
                     enrich_record(record, inspection);
+                    record.nodeye_agent |= docker_identity::inspected_agent(inspection);
                 }
                 if let Some(stats) = stats {
                     let previous = self.previous.get(&record.docker_id);
@@ -582,6 +587,11 @@ fn container_record(container: &ContainerSummary) -> ContainerRecord {
             .unwrap_or_default(),
         image_reference: container.image.clone().unwrap_or_default(),
         image_id: container.image_id.clone().unwrap_or_default(),
+        nodeye_agent: docker_identity::is_agent(
+            container.id.as_deref(),
+            container.image.as_deref(),
+            container.labels.as_ref(),
+        ),
         state: container_state(container).into(),
         health: container_health(container).into(),
         ports,

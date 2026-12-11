@@ -1,4 +1,5 @@
 mod checks;
+mod reports;
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -22,10 +23,12 @@ use serde::Deserialize;
 use tokio::{
     net::TcpListener,
     sync::{mpsc, watch},
-    task::JoinSet,
+    task::{JoinHandle, JoinSet},
     time::{self, Instant},
 };
 use uuid::Uuid;
+
+pub(crate) use reports::PendingReports;
 
 use crate::{
     config::Config,
@@ -71,11 +74,15 @@ enum Health {
 type Finished = (Uuid, i32, checks::Outcome, i64);
 
 impl Uptime {
-    pub fn start(config: &Config) -> Arc<Self> {
+    pub fn start(config: &Config, pending: PendingReports) -> (Arc<Self>, JoinHandle<()>) {
         let (assignments, changes) = watch::channel(Vec::new());
+        let sequence = pending.results.last().map_or(0, |report| report.sequence);
         let uptime = Arc::new(Self {
             assignments,
-            results: Mutex::default(),
+            results: Mutex::new(Results {
+                sequence,
+                pending: pending.results.into(),
+            }),
             push: Mutex::default(),
             push_enabled: AtomicBool::new(false),
         });
@@ -85,8 +92,19 @@ impl Uptime {
             API_DEFAULT_VERSION,
         )
         .ok();
-        tokio::spawn(uptime.clone().run(changes, checks::Clients::new(docker)));
-        uptime
+        let task = tokio::spawn(uptime.clone().run(changes, checks::Clients::new(docker)));
+        (uptime, task)
+    }
+
+    pub async fn checkpoint(&self, config: &Config, enrollment: String) -> std::io::Result<()> {
+        let pending = {
+            let mut results = self.results.lock().expect("uptime buffer");
+            PendingReports {
+                enrollment,
+                results: std::mem::take(&mut results.pending).into(),
+            }
+        };
+        pending.save(&config.database_path).await
     }
 
     pub async fn listen(self: &Arc<Self>, config: &Config) -> Option<String> {

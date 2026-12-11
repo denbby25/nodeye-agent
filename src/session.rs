@@ -58,16 +58,16 @@ pub async fn run(
     config: &Config,
     repository: &Repository,
     telemetry: &Telemetry,
+    uptime: Arc<Uptime>,
     endpoint: Endpoint,
     authorization: MetadataValue<Ascii>,
-    enrollment: String,
+    enrollment: &str,
 ) {
     let remote = Arc::new(RemoteDocker::new(
         config,
         repository.clone(),
         telemetry.inventory_changed.clone(),
     ));
-    let uptime = Uptime::start(config);
     let uptime_push_url = uptime.listen(config).await;
     let services = Services {
         remote,
@@ -97,7 +97,7 @@ pub async fn run(
         capabilities.push(Capability::HostNetwork);
     }
     let hello = AgentHello {
-        agent_id: enrollment,
+        agent_id: enrollment.into(),
         boot_id: telemetry.boot.clone(),
         agent_version: env!("CARGO_PKG_VERSION").into(),
         poll_interval_ms: 1_000,

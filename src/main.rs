@@ -3,6 +3,7 @@
 mod collector;
 mod config;
 mod docker;
+mod docker_identity;
 mod docker_resources;
 mod gpu;
 mod host;
@@ -23,9 +24,17 @@ use std::{env, error::Error, process::ExitCode, time::Duration};
 use chrono_tz::Tz;
 use tokio::{signal, sync::watch};
 
-use crate::{config::Config, repository::Repository};
+use crate::{
+    config::Config,
+    repository::Repository,
+    uptime::{PendingReports, Uptime},
+};
 
 fn main() -> ExitCode {
+    if env::args().nth(1).as_deref() == Some(recreate::WORKER_COMMAND) {
+        let _ = logging::init(Tz::UTC);
+        return recreate::worker_main(env::args_os().nth(2));
+    }
     let _ = rustls::crypto::ring::default_provider().install_default();
     let override_value = env::var_os("TZ").filter(|value| !value.is_empty());
     let override_zone = override_value
@@ -67,16 +76,22 @@ async fn serve(log_zone: Option<watch::Sender<Tz>>) -> Result<(), Box<dyn Error>
     log::info!("Connecting to server at {}", server_endpoint.uri());
 
     let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())?;
+    let pending = PendingReports::load(&config.database_path, &enrollment).await?;
+    let (uptime, uptime_task) = Uptime::start(&config, pending);
     let shutdown = async {
         tokio::select! {
             result = signal::ctrl_c() => result,
             _ = terminate.recv() => Ok(()),
         }
     };
-    tokio::select! {
-        result = collector::run(&config, &repository, &telemetry, shutdown) => result?,
-        _ = session::run(&config, &repository, &telemetry, server_endpoint, authorization, enrollment) => {},
-    }
+    let collected = tokio::select! {
+        result = collector::run(&config, &repository, &telemetry, shutdown) => result,
+        _ = session::run(&config, &repository, &telemetry, uptime.clone(), server_endpoint, authorization, &enrollment) => Ok(()),
+    };
+    uptime_task.abort();
+    let _ = uptime_task.await;
+    uptime.checkpoint(&config, enrollment).await?;
+    collected?;
     log::info!("Agent shut down");
     Ok(())
 }

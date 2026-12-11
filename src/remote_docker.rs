@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -31,10 +32,14 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::{config::Config, docker_resources, image_updates, recreate, repository::Repository};
+use crate::{
+    config::Config, docker_identity, docker_resources, image_updates, recreate,
+    repository::Repository,
+};
 
 pub struct RemoteDocker {
     socket: String,
+    database_path: PathBuf,
     repository: Repository,
     inventory_changed: Arc<AtomicBool>,
     execution: Arc<Semaphore>,
@@ -49,6 +54,7 @@ impl RemoteDocker {
     ) -> Self {
         Self {
             socket: config.docker_socket.to_string_lossy().into_owned(),
+            database_path: config.database_path.clone(),
             repository,
             inventory_changed,
             execution: Arc::new(Semaphore::new(1)),
@@ -238,11 +244,7 @@ impl RemoteDocker {
                     "Docker operation {id} ended with {state:?} (Docker error: {code:?})"
                 ),
             }
-            let _ = time::timeout(
-                Duration::from_secs(2),
-                sender.send(operation_frame(id, outcome)),
-            )
-            .await;
+            let _ = sender.send(operation_frame(id, outcome)).await;
         });
     }
 
@@ -351,12 +353,38 @@ impl RemoteDocker {
         else {
             return;
         };
-        if let Ok(Some((_, state))) = self.repository.operation(&id).await {
-            let outcome = state
-                .and_then(|bytes| OperationResult::decode(bytes.as_slice()).ok())
-                .unwrap_or_else(unknown);
-            let _ = sender.try_send(operation_frame(id, outcome));
+        if let Ok(Some((request, state))) = self.repository.operation(&id).await {
+            let outcome = match state {
+                Some(bytes) => {
+                    OperationResult::decode(bytes.as_slice()).unwrap_or_else(|_| unknown())
+                }
+                None => self.read_interrupted(&id, &request).await,
+            };
+            drop(_permit);
+            let _ = sender.send(operation_frame(id, outcome)).await;
         }
+    }
+
+    async fn read_interrupted(&self, id: &str, request: &[u8]) -> OperationResult {
+        if let (Ok(request), Ok(client), Ok(id)) = (
+            ExecuteContainerOperation::decode(request),
+            self.client(),
+            Uuid::parse_str(id),
+        ) && request.action() == ContainerAction::PullAndRecreateRunning
+            && let Some(deadline) = request
+                .deadline
+                .and_then(|stamp| SystemTime::try_from(stamp).ok())
+            && let Ok(remaining) = deadline.duration_since(SystemTime::now())
+        {
+            return recreate::wait_for_result(
+                &client,
+                &self.repository,
+                id,
+                time::Instant::now() + remaining.min(Duration::from_secs(285)),
+            )
+            .await;
+        }
+        unknown()
     }
 
     async fn perform(
@@ -378,6 +406,7 @@ impl RemoteDocker {
                     Ok(Some((_, Some(previous)))) => {
                         OperationResult::decode(previous.as_slice()).unwrap_or_else(|_| unknown())
                     }
+                    Ok(Some((previous, None))) => self.read_interrupted(id, &previous).await,
                     _ => unknown(),
                 };
             }
@@ -392,11 +421,13 @@ impl RemoteDocker {
         }
         let outcome = self.call_docker(&request, reporter).await;
         self.inventory_changed.store(true, Ordering::Relaxed);
-        if self
-            .repository
-            .finish_operation(id, &outcome.encode_to_vec())
-            .await
-            .is_err()
+        // A lost worker response may still be written by the detached process.
+        if outcome.outcome() != OperationOutcome::Unknown
+            && self
+                .repository
+                .finish_operation(id, &outcome.encode_to_vec())
+                .await
+                .is_err()
         {
             log::error!("Could not store the result of Docker operation {id}");
             return unknown();
@@ -486,6 +517,20 @@ impl RemoteDocker {
                 );
             }
         };
+        let labels = current
+            .config
+            .as_ref()
+            .and_then(|config| config.labels.as_ref());
+        if docker_identity::is_worker(labels)
+            || (matches!(action, ContainerAction::Stop | ContainerAction::Remove)
+                && docker_identity::inspected_agent(&current))
+        {
+            return result(
+                OperationOutcome::Rejected,
+                DockerErrorCode::PolicyDenied,
+                "This action is unavailable for a Nodeye agent or its replacement worker.",
+            );
+        }
         if let Some(reference) = &request.image_reference {
             if current.config.and_then(|config| config.image).as_ref() != Some(reference) {
                 return result(
@@ -515,12 +560,50 @@ impl RemoteDocker {
             };
         }
         if recreate {
-            return recreate::run(
+            let owner = docker_identity::own_id();
+            let self_update = owner == Some(target);
+            if owner.is_none() && docker_identity::inspected_agent(&current) {
+                return result(
+                    OperationOutcome::Rejected,
+                    DockerErrorCode::NotSupported,
+                    "Nodeye could not identify the agent container for a safe replacement.",
+                );
+            }
+            let plan = match recreate::prepare(
                 &client,
                 target,
                 current,
                 request.automatic,
+                self_update,
                 reporter,
+                expires,
+            )
+            .await
+            {
+                Ok(Some(plan)) => plan,
+                Ok(None) => return success(),
+                Err(outcome) => return *outcome,
+            };
+            if let (Some(owner), Ok(id)) = (owner, Uuid::parse_str(&request.operation_id)) {
+                return recreate::launch(
+                    &client,
+                    &self.repository,
+                    (&self.database_path, Path::new(&self.socket)),
+                    (owner, id),
+                    plan,
+                    reporter,
+                    expires,
+                )
+                .await;
+            }
+            // A native agent is already independent of the Docker containers it manages.
+            return recreate::replace(
+                &client,
+                target,
+                plan,
+                |phase, message| {
+                    reporter.step(phase, message);
+                },
                 expires,
             )
             .await;

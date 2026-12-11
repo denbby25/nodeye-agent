@@ -70,19 +70,11 @@ impl Repository {
         &self,
         id: &str,
     ) -> Result<Option<(Vec<u8>, Option<Vec<u8>>)>, sqlx::Error> {
-        sqlx::query_as("SELECT request,result FROM container_operation WHERE id=?")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await
+        operation(&self.pool, id).await
     }
 
     pub async fn finish_operation(&self, id: &str, result: &[u8]) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE container_operation SET result=? WHERE id=?")
-            .bind(result)
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        finish_operation(&self.pool, id, result).await
     }
 
     pub async fn claim_prune(&self, id: &str) -> Result<bool, sqlx::Error> {
@@ -198,6 +190,42 @@ pub(crate) fn now_millis() -> i64 {
 
 fn timestamp_millis(timestamp: &Timestamp) -> i64 {
     timestamp.seconds * 1_000 + i64::from(timestamp.nanos / 1_000_000)
+}
+
+// The worker opens the existing journal without migrating or pruning the database.
+pub(crate) async fn open_operation_journal(path: &Path) -> Result<SqlitePool, sqlx::Error> {
+    SqlitePoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(2))
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(path)
+                .busy_timeout(Duration::from_secs(1)),
+        )
+        .await
+}
+
+pub(crate) async fn operation(
+    pool: &SqlitePool,
+    id: &str,
+) -> Result<Option<(Vec<u8>, Option<Vec<u8>>)>, sqlx::Error> {
+    sqlx::query_as("SELECT request,result FROM container_operation WHERE id=?")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+pub(crate) async fn finish_operation(
+    pool: &SqlitePool,
+    id: &str,
+    result: &[u8],
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE container_operation SET result=? WHERE id=? AND result IS NULL")
+        .bind(result)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 #[cfg(test)]
