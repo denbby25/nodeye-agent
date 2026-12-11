@@ -454,6 +454,7 @@ async fn send_history(
     request: wire::ReadMetricHistory,
     mut samples: BTreeMap<i64, MetricBatch>,
 ) {
+    let fields = request.fields();
     let id = request.request_id;
     let step = i64::from(request.step_seconds) * 1_000;
     let bounds = request.end_millis.checked_sub(request.start_millis);
@@ -476,7 +477,7 @@ async fn send_history(
                 samples.entry(slot).or_insert(sample);
             }
             for mut sample in samples.into_values() {
-                compact_history_sample(&mut sample);
+                compact_history_sample(&mut sample, fields);
                 let chunk = wire::MetricHistoryChunk {
                     request_id: id.clone(),
                     sample: Some(sample),
@@ -521,9 +522,14 @@ async fn send_history(
 }
 
 // Stored samples also serve live telemetry. History only needs fields used by chart frames.
-fn compact_history_sample(sample: &mut MetricBatch) {
+fn compact_history_sample(sample: &mut MetricBatch, fields: wire::MetricHistoryFields) {
     sample.boot_id.clear();
     sample.sequence = 0;
+    match fields {
+        wire::MetricHistoryFields::Host => sample.containers.clear(),
+        wire::MetricHistoryFields::Docker => sample.host = None,
+        wire::MetricHistoryFields::Full => {}
+    }
     if let Some(host) = sample.host.as_mut() {
         host.addresses.clear();
         host.uptime_seconds = None;
@@ -572,6 +578,40 @@ fn queue(sender: &mpsc::Sender<AgentFrame>, payload: Payload) -> Result<(), Stat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chart_history_sends_only_the_requested_metric_fields() {
+        let full = MetricBatch {
+            host: Some(wire::HostMetrics {
+                temperatures: vec![wire::TemperatureSensor {
+                    id: "cpu".into(),
+                    name: "CPU".into(),
+                    celsius: 52.5,
+                }],
+                ..Default::default()
+            }),
+            containers: (0..500)
+                .map(|id| wire::ContainerMetrics {
+                    docker_id: format!("container-{id:064}"),
+                    host_cpu_percent: Some(5.0),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let full_size = full.encoded_len();
+        let mut host = full.clone();
+        compact_history_sample(&mut host, wire::MetricHistoryFields::Host);
+        assert_eq!(host.host, full.host);
+        assert!(host.containers.is_empty());
+        assert!(host.encoded_len() < full_size / 100);
+
+        let mut docker = full;
+        compact_history_sample(&mut docker, wire::MetricHistoryFields::Docker);
+        assert!(docker.host.is_none());
+        assert_eq!(docker.containers.len(), 500);
+        assert_eq!(docker.containers[0].host_cpu_percent, Some(5.0));
+    }
 
     #[tokio::test]
     async fn history_backpressure_keeps_heartbeats_moving() -> Result<(), Box<dyn Error>> {
@@ -622,6 +662,7 @@ mod tests {
             start_millis: start,
             end_millis: start + 120 * 30_000,
             step_seconds: 30,
+            ..Default::default()
         };
         let transfer = tokio::spawn(send_history(
             repository,

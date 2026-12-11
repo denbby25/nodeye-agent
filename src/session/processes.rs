@@ -10,10 +10,11 @@ use std::{
 };
 
 use nodeye_agent::protocol::{HostProcess, HostProcessPage, ProcessSort, ReadHostProcesses};
-use nodeye_monitoring::activity::PROCESS_LIMIT;
 use tokio::{sync::Mutex, task, time};
 
-use crate::repository::{ProcessReading, Repository, now_millis};
+use crate::repository::{
+    PROCESS_SAMPLE_INTERVAL_MILLIS, ProcessReading, ProcessUsage, Repository, now_millis,
+};
 
 const PAGE_SIZE: usize = 10;
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
@@ -180,7 +181,7 @@ fn baseline(proc: &Path) -> io::Result<Baseline> {
     })
 }
 
-fn sample(proc: &Path, first: &Baseline, sort_names: bool) -> io::Result<Snapshot> {
+fn sample(proc: &Path, first: &Baseline, sort_for_display: bool) -> io::Result<Snapshot> {
     let current_ticks = crate::host::read_cpu(proc).map(|(total, _)| total);
     let total_ticks = current_ticks
         .zip(first.total_ticks)
@@ -211,24 +212,27 @@ fn sample(proc: &Path, first: &Baseline, sort_names: bool) -> io::Result<Snapsho
             })
         })
         .collect();
-    cpu.sort_unstable_by(|a, b| {
-        b.row
-            .cpu_percent
-            .partial_cmp(&a.row.cpu_percent)
-            .unwrap_or(Ordering::Equal)
-            .then(a.row.pid.cmp(&b.row.pid))
-    });
-    let mut memory: Vec<_> = (0..cpu.len()).collect();
-    memory.sort_unstable_by(|&a, &b| {
-        cpu[b]
-            .row
-            .memory_bytes
-            .cmp(&cpu[a].row.memory_bytes)
-            .then(cpu[a].row.pid.cmp(&cpu[b].row.pid))
-    });
+    let mut memory = Vec::new();
+    if sort_for_display {
+        cpu.sort_unstable_by(|a, b| {
+            b.row
+                .cpu_percent
+                .partial_cmp(&a.row.cpu_percent)
+                .unwrap_or(Ordering::Equal)
+                .then(a.row.pid.cmp(&b.row.pid))
+        });
+        memory.extend(0..cpu.len());
+        memory.sort_unstable_by(|&a, &b| {
+            cpu[b]
+                .row
+                .memory_bytes
+                .cmp(&cpu[a].row.memory_bytes)
+                .then(cpu[a].row.pid.cmp(&cpu[b].row.pid))
+        });
+    }
     Ok(Snapshot {
         sampled: Instant::now(),
-        names: if sort_names {
+        names: if sort_for_display {
             name_order(&cpu)
         } else {
             Vec::new()
@@ -242,13 +246,17 @@ fn sample(proc: &Path, first: &Baseline, sort_names: bool) -> io::Result<Snapsho
     })
 }
 
-pub(crate) async fn record_peaks(proc: PathBuf, agent_boot: String, repository: Repository) {
+pub(crate) async fn record_process_usage(
+    proc: PathBuf,
+    agent_boot: String,
+    repository: Repository,
+) {
     let boot = tokio::fs::read_to_string(proc.join("sys/kernel/random/boot_id"))
         .await
         .ok()
         .and_then(|value| uuid::Uuid::parse_str(value.trim()).ok())
         .map_or(agent_boot, |value| value.to_string());
-    let mut ticks = time::interval(Duration::from_secs(10));
+    let mut ticks = time::interval(Duration::from_millis(PROCESS_SAMPLE_INTERVAL_MILLIS as u64));
     ticks.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut previous: Option<Arc<Baseline>> = None;
     let mut failed = false;
@@ -258,14 +266,14 @@ pub(crate) async fn record_peaks(proc: PathBuf, agent_boot: String, repository: 
         let result = task::spawn_blocking(move || {
             let first = previous.unwrap_or_default();
             let snapshot = sample(&proc, &first, false)?;
-            Ok::<_, io::Error>((snapshot.peaks(), snapshot.baseline))
+            Ok::<_, io::Error>((now_millis(), snapshot.usage(), snapshot.baseline))
         })
         .await;
         let error = match result {
-            Ok(Ok((peaks, baseline))) => {
+            Ok(Ok((observed_at, usage, baseline))) => {
                 previous = Some(baseline);
                 repository
-                    .store_process_peaks(&boot, now_millis(), &peaks)
+                    .store_process_usage(&boot, observed_at, &usage)
                     .await
                     .err()
                     .map(|error| error.to_string())
@@ -287,20 +295,28 @@ pub(crate) async fn record_peaks(proc: PathBuf, agent_boot: String, repository: 
 }
 
 impl Snapshot {
-    fn peaks(&self) -> Vec<ProcessReading> {
-        let mut rows = Vec::with_capacity(2 * PROCESS_LIMIT);
-        for sample in self.cpu.iter().take(PROCESS_LIMIT) {
-            if let Some(value) = sample.row.cpu_percent.filter(|value| *value > 0.0) {
-                rows.push(sample.reading(ProcessSort::Cpu, value));
+    fn usage(&self) -> ProcessUsage {
+        let mut usage = ProcessUsage {
+            rows: Vec::with_capacity(self.cpu.len()),
+            ..ProcessUsage::default()
+        };
+        for sample in &self.cpu {
+            if let Some(value) = sample.row.cpu_percent {
+                usage.cpu_available = true;
+                if value > 0.0 {
+                    usage.rows.push(sample.reading(ProcessSort::Cpu, value));
+                }
+            }
+            if let Some(value) = sample.row.memory_bytes {
+                usage.memory_available = true;
+                if value > 0 {
+                    usage
+                        .rows
+                        .push(sample.reading(ProcessSort::Memory, value as f64));
+                }
             }
         }
-        for index in self.memory.iter().take(PROCESS_LIMIT) {
-            let sample = &self.cpu[*index];
-            if let Some(value) = sample.row.memory_bytes.filter(|value| *value > 0) {
-                rows.push(sample.reading(ProcessSort::Memory, value as f64));
-            }
-        }
-        rows
+        usage
     }
 }
 
@@ -419,6 +435,44 @@ fn resident_bytes(path: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_samples_include_processes_below_the_instantaneous_top_ten() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let proc = directory.path();
+        fs::write(proc.join("stat"), "cpu  2000 0 0 5000\n")?;
+        let mut previous = Baseline {
+            total_ticks: Some(6000),
+            ..Baseline::default()
+        };
+        for pid in 1..=12 {
+            let path = proc.join(pid.to_string());
+            fs::create_dir(&path)?;
+            fs::write(
+                path.join("stat"),
+                format!("{pid} (worker) R 1 2 3 4 5 6 7 8 9 10 {pid} 0 14 15 16 17 18 19 201 0"),
+            )?;
+            fs::write(path.join("status"), format!("VmRSS:\t{pid} kB\n"))?;
+            previous.processes.insert(pid, (201, 0));
+        }
+
+        let usage = sample(proc, &previous, false)?.usage();
+        assert!(usage.cpu_available);
+        assert!(usage.memory_available);
+        assert_eq!(usage.rows.len(), 24);
+        assert!(
+            usage
+                .rows
+                .iter()
+                .any(|row| row.pid == 1 && row.metric == ProcessSort::Cpu && row.value == 0.1)
+        );
+        assert!(
+            usage.rows.iter().any(|row| row.pid == 1
+                && row.metric == ProcessSort::Memory
+                && row.value == 1024.0)
+        );
+        Ok(())
+    }
 
     #[test]
     fn process_stat_handles_delimiters_in_the_command_name() {

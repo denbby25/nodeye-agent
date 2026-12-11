@@ -16,7 +16,7 @@ use crate::{
     host::HostSampler,
     repository::Repository,
     sensors::TemperatureSampler,
-    session::{Telemetry, processes::record_peaks},
+    session::{Telemetry, processes::record_process_usage},
 };
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -38,7 +38,7 @@ pub(crate) async fn run(
         repository.clone(),
     );
 
-    let process_history = tokio::spawn(record_peaks(
+    let process_history = tokio::spawn(record_process_usage(
         config.host_proc.clone(),
         telemetry.boot.clone(),
         repository.clone(),

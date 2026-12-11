@@ -8,6 +8,15 @@ use uuid::Uuid;
 
 use super::{Repository, now_millis};
 
+pub(crate) const PROCESS_SAMPLE_INTERVAL_MILLIS: i64 = 10_000;
+
+#[derive(Default)]
+pub(crate) struct ProcessUsage {
+    pub cpu_available: bool,
+    pub memory_available: bool,
+    pub rows: Vec<ProcessReading>,
+}
+
 pub(crate) struct ProcessReading {
     pub metric: ProcessSort,
     pub pid: u32,
@@ -17,40 +26,72 @@ pub(crate) struct ProcessReading {
 }
 
 impl Repository {
-    pub(crate) async fn store_process_peaks(
+    pub(crate) async fn store_process_usage(
         &self,
         boot: &str,
         observed_at: i64,
-        rows: &[ProcessReading],
+        usage: &ProcessUsage,
     ) -> Result<(), sqlx::Error> {
+        let slot = observed_at / PROCESS_SAMPLE_INTERVAL_MILLIS;
         let mut tx = self.pool.begin().await?;
-        if !rows.is_empty() {
+        let inserted = sqlx::query(
+            "INSERT INTO process_usage_snapshot VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
+        )
+        .bind(slot)
+        .bind(observed_at)
+        .bind(usage.cpu_available)
+        .bind(usage.memory_available)
+        .execute(&mut *tx)
+        .await?;
+        if inserted.rows_affected() == 0 {
+            return tx.commit().await;
+        }
+
+        // Extend unchanged readings across adjacent slots to keep stable processes compact.
+        for batch in usage.rows.chunks(1_000) {
             QueryBuilder::new(
-                "INSERT INTO process_peak_sample
-                 (observed_at_millis, metric, boot_id, pid, started, name, value) ",
+                "WITH snapshot(boot_id, slot) AS (VALUES (",
             )
-            .push_values(rows, |mut statement, row| {
+            .push_bind(boot)
+            .push(", ")
+            .push_bind(slot)
+            .push(")), readings(metric, pid, started, name, value) AS (")
+            .push_values(batch, |mut statement, row| {
                 statement
-                    .push_bind(observed_at)
                     .push_bind(row.metric as i32)
-                    .push_bind(boot)
                     .push_bind(i64::from(row.pid))
                     .push_bind(row.started as i64)
                     .push_bind(&row.name)
                     .push_bind(row.value);
             })
+            .push(
+                ") INSERT INTO process_usage_span
+                   (metric, boot_id, pid, started, first_slot, last_slot, name, value)
+                 SELECT r.metric, s.boot_id, r.pid, r.started,
+                        coalesce(p.first_slot, s.slot), coalesce(p.last_slot, s.slot), r.name, r.value
+                 FROM snapshot s CROSS JOIN readings r LEFT JOIN process_usage_span p
+                   ON p.last_slot = s.slot - 1 AND p.metric = r.metric AND p.boot_id = s.boot_id
+                  AND p.pid = r.pid AND p.started = r.started AND p.name = r.name AND p.value = r.value
+                 WHERE true ON CONFLICT DO UPDATE SET last_slot = (SELECT slot FROM snapshot)",
+            )
             .build()
             .persistent(false)
             .execute(&mut *tx)
             .await?;
         }
         // Bound catch-up work after an agent has been offline.
+        let cutoff = (now_millis() - self.retention_millis) / PROCESS_SAMPLE_INTERVAL_MILLIS;
+        sqlx::query("DELETE FROM process_usage_snapshot WHERE slot < ?")
+            .bind(cutoff)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(
-            "DELETE FROM process_peak_sample WHERE rowid IN (
-                 SELECT rowid FROM process_peak_sample WHERE observed_at_millis < ? LIMIT 20000
+            "DELETE FROM process_usage_span WHERE (last_slot, metric, boot_id, pid, started) IN (
+                 SELECT last_slot, metric, boot_id, pid, started FROM process_usage_span
+                 WHERE last_slot < ? LIMIT 20000
              )",
         )
-        .bind(now_millis() - self.retention_millis)
+        .bind(cutoff)
         .execute(&mut *tx)
         .await?;
         tx.commit().await
@@ -113,16 +154,32 @@ impl Repository {
                 {
                     return Ok(None);
                 }
-                // Group by lifetime as Linux can reuse a PID. SQLite takes the name
-                // from the row that contributed MAX(value).
+                // Count all valid snapshots, including those where the process was absent or idle.
+                // Group by lifetime because Linux can reuse PIDs. MAX selects the latest name.
                 let rows = sqlx::query_as::<_, (u32, String, f64)>(
-                    "SELECT pid, name, max(value) AS peak FROM process_peak_sample
-                     WHERE metric = ? AND observed_at_millis >= ? AND observed_at_millis <= ?
-                     GROUP BY boot_id, pid, started ORDER BY peak DESC, pid, boot_id, started LIMIT ?",
+                    "WITH window AS (
+                         SELECT min(slot) AS first, max(slot) AS last,
+                                count(*) FILTER (WHERE CASE ?1 WHEN ?2 THEN cpu_available
+                                                         ELSE memory_available END) AS samples
+                         FROM process_usage_snapshot
+                         WHERE slot BETWEEN ?3 / ?5 AND ?4 / ?5
+                           AND observed_at_millis BETWEEN ?3 AND ?4
+                     ), averages AS (
+                         SELECT pid, name, boot_id, started,
+                                sum(value * (min(last_slot, last) - max(first_slot, first) + 1))
+                                    / samples AS average, max(last_slot) AS latest
+                         FROM window CROSS JOIN process_usage_span
+                         WHERE samples > 0 AND metric = ?1 AND last_slot >= first AND first_slot <= last
+                         GROUP BY boot_id, pid, started
+                     )
+                     SELECT pid, name, average FROM averages
+                     ORDER BY average DESC, pid, boot_id, started LIMIT ?6",
                 )
                 .bind(request.metric)
+                .bind(ProcessSort::Cpu as i32)
                 .bind(request.start_millis.max(now_millis() - self.retention_millis))
                 .bind(request.end_millis)
+                .bind(PROCESS_SAMPLE_INTERVAL_MILLIS)
                 .bind(PROCESS_LIMIT as i64)
                 .fetch_all(&self.pool)
                 .await?;
@@ -172,63 +229,105 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn ranks_window_peaks_by_metric_without_merging_reused_pids()
+    async fn ranks_the_twenty_highest_window_averages_by_metric()
     -> Result<(), Box<dyn std::error::Error>> {
         let repository = Repository::open(Path::new(":memory:"), 30).await?;
-        let start = now_millis() - 60_000;
-        let cpu = |pid, started, name: &str, value| ProcessReading {
-            metric: ProcessSort::Cpu,
+        let interval = PROCESS_SAMPLE_INTERVAL_MILLIS;
+        let start = (now_millis() / interval - 361) * interval + 250;
+        let end = start + 3_600_000;
+        let reading = |metric, pid, started, name: &str, value| ProcessReading {
+            metric,
             pid,
             started,
             name: name.into(),
             value,
         };
-        repository
-            .store_process_peaks("boot", start - 1, &[cpu(3, 1, "out of range", 100.0)])
-            .await?;
-        repository
-            .store_process_peaks(
-                "boot",
-                start,
-                &[cpu(3, 2, "first", 60.0), cpu(7, 1, "second", 70.0)],
-            )
-            .await?;
-        repository
-            .store_process_peaks(
-                "boot",
-                start + 10_000,
-                &[
-                    cpu(3, 2, "first", 15.0),
-                    cpu(3, 5, "new process", 20.0),
-                    ProcessReading {
-                        metric: ProcessSort::Memory,
-                        ..cpu(9, 7, "memory", 300.0)
-                    },
-                ],
-            )
-            .await?;
-        let result = repository
-            .activity(Some(Query::ProcessPeaks(ReadProcessPeaks {
-                start_millis: start,
-                end_millis: start + 10_000,
-                metric: ProcessSort::Cpu.into(),
-            })))
-            .await?;
-        let Some(Reply::ProcessPeaks(peaks)) = result else {
-            panic!("expected process peaks");
-        };
-        assert_eq!(
-            peaks
-                .rows
-                .iter()
-                .map(|row| (row.pid, row.name.as_str(), row.value))
-                .collect::<Vec<_>>(),
-            [
-                (7, "second", 70.0),
-                (3, "first", 60.0),
-                (3, "new process", 20.0)
-            ],
-        );
+        for index in -1..=360 {
+            let mut usage = ProcessUsage {
+                cpu_available: index != 170,
+                memory_available: true,
+                ..ProcessUsage::default()
+            };
+            for (metric, scale, available) in [
+                (ProcessSort::Cpu, 1.0, usage.cpu_available),
+                (ProcessSort::Memory, 1000.0, usage.memory_available),
+            ] {
+                if !available {
+                    continue;
+                }
+                usage.rows.extend([
+                    reading(metric, 7, 1, "steady", 8.0 * scale),
+                    reading(metric, 3, 2, "worker", 3.0 * scale),
+                ]);
+                if index == 0 {
+                    usage.rows.extend([
+                        reading(metric, 3, 5, "reused pid", 100.0 * scale),
+                        reading(metric, 9, 1, "burst", 96.0 * scale),
+                    ]);
+                } else if !(0..360).contains(&index) {
+                    usage
+                        .rows
+                        .push(reading(metric, 7, 2, "out of range", 100.0 * scale));
+                }
+                for pid in 10..=30 {
+                    usage
+                        .rows
+                        .push(reading(metric, pid, 1, "light", 0.5 * scale));
+                }
+            }
+            // The last snapshot shares the end slot but falls outside the selected time range.
+            let observed_at = start + interval * index + i64::from(index == 360);
+            repository
+                .store_process_usage("boot", observed_at, &usage)
+                .await?;
+        }
+        let spans: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM process_usage_span WHERE pid = 7 AND started = 1",
+        )
+        .fetch_one(&repository.pool)
+        .await?;
+        assert_eq!(spans, 3, "unchanged readings should extend adjacent spans");
+
+        for (metric, scale) in [(ProcessSort::Cpu, 1.0), (ProcessSort::Memory, 1000.0)] {
+            let result = repository
+                .activity(Some(Query::ProcessPeaks(ReadProcessPeaks {
+                    start_millis: start,
+                    end_millis: end,
+                    metric: metric.into(),
+                })))
+                .await?;
+            let Some(Reply::ProcessPeaks(averages)) = result else {
+                panic!("expected process averages");
+            };
+            assert_eq!(averages.rows.len(), PROCESS_LIMIT);
+            assert_eq!(averages.rows[0].name, "steady");
+            assert_eq!(averages.rows[0].value, 8.0 * scale);
+            assert_eq!(averages.rows[1].name, "worker");
+            assert_eq!(averages.rows[1].value, 3.0 * scale);
+            assert_eq!(averages.rows[19].pid, 27);
+            assert_eq!(averages.rows[19].value, 0.5 * scale);
+            assert!(averages.rows.iter().all(|row| row.name != "reused pid"));
+            assert!(
+                averages
+                    .rows
+                    .windows(2)
+                    .all(|rows| rows[0].value >= rows[1].value)
+            );
+
+            let result = repository
+                .activity(Some(Query::ProcessPeaks(ReadProcessPeaks {
+                    start_millis: start,
+                    end_millis: start + 1000,
+                    metric: metric.into(),
+                })))
+                .await?;
+            let Some(Reply::ProcessPeaks(averages)) = result else {
+                panic!("expected process averages");
+            };
+            assert_eq!(averages.rows[0].name, "reused pid");
+            assert_eq!(averages.rows[1].name, "burst");
+            assert_eq!(averages.rows[1].value, 96.0 * scale);
+        }
         Ok(())
     }
 
