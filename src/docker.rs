@@ -537,6 +537,11 @@ fn container_state(container: &ContainerSummary) -> ContainerState {
 }
 
 fn container_health(container: &ContainerSummary) -> ContainerHealth {
+    // Docker can report unhealthy when it shuts down a container's health monitor.
+    if container_state(container) != ContainerState::Running {
+        return ContainerHealth::Unspecified;
+    }
+
     use bollard::models::ContainerSummaryHealthStatusEnum as Health;
     match container.health.as_ref().and_then(|health| health.status) {
         Some(Health::HEALTHY) => ContainerHealth::Healthy,
@@ -544,7 +549,7 @@ fn container_health(container: &ContainerSummary) -> ContainerHealth {
         Some(Health::STARTING) => ContainerHealth::Starting,
         Some(Health::NONE) => ContainerHealth::None,
         _ => {
-            // Before API v1.52 Docker included health in the summary status text.
+            // Older Docker APIs report health only in the summary status text.
             let suffix = container
                 .status
                 .as_deref()
@@ -697,34 +702,6 @@ fn enrich_record(record: &mut ContainerRecord, inspection: &ContainerInspectResp
     {
         record.exit_code = i32::try_from(code).ok();
     }
-    if record.health() != ContainerHealth::Unspecified {
-        return;
-    }
-
-    use bollard::models::HealthStatusEnum as Health;
-    let health = match inspection
-        .state
-        .as_ref()
-        .and_then(|state| state.health.as_ref())
-        .and_then(|health| health.status)
-    {
-        Some(Health::HEALTHY) => ContainerHealth::Healthy,
-        Some(Health::UNHEALTHY) => ContainerHealth::Unhealthy,
-        Some(Health::STARTING) => ContainerHealth::Starting,
-        Some(Health::NONE) => ContainerHealth::None,
-        _ => match inspection
-            .config
-            .as_ref()
-            .and_then(|config| config.healthcheck.as_ref())
-            .and_then(|check| check.test.as_ref())
-            .and_then(|test| test.first())
-            .map(String::as_str)
-        {
-            None | Some("NONE" | "") => ContainerHealth::None,
-            _ => ContainerHealth::Unspecified,
-        },
-    };
-    record.health = health.into();
 }
 
 fn has_stats(state: ContainerState) -> bool {
@@ -898,7 +875,9 @@ mod tests {
 
     use axum::{Json, Router, routing::get};
     use bollard::{API_DEFAULT_VERSION, Docker, models::ContainerSummary};
-    use nodeye_agent::protocol::{BlockIoMetrics, ContainerHealth, DockerHost, DockerResources};
+    use nodeye_agent::protocol::{
+        BlockIoMetrics, ContainerHealth, ContainerState, DockerHost, DockerResources,
+    };
     use prost_types::Timestamp;
     use tokio::{net::UnixListener, time::Instant};
 
@@ -945,11 +924,6 @@ mod tests {
             ),
             ("Up 5 seconds", None, ContainerHealth::Unspecified),
             (
-                "Exited (1) 5 seconds ago",
-                None,
-                ContainerHealth::Unspecified,
-            ),
-            (
                 "Up 5 seconds (unhealthy)",
                 Some("healthy"),
                 ContainerHealth::Healthy,
@@ -960,12 +934,33 @@ mod tests {
                 ContainerHealth::None,
             ),
         ] {
-            let mut json = serde_json::json!({"Status": status});
+            let mut json = serde_json::json!({"State": "running", "Status": status});
             if let Some(health) = structured {
                 json["Health"] = serde_json::json!({"Status": health});
             }
             let summary = serde_json::from_value(json).unwrap();
             assert_eq!(container_record(&summary).health(), expected, "{status}");
+        }
+    }
+
+    #[test]
+    fn stopped_container_does_not_report_health() {
+        let inspection = serde_json::from_value(serde_json::json!({
+            "State": {"Status": "exited", "ExitCode": 1, "Health": {"Status": "unhealthy"}}
+        }))
+        .unwrap();
+        for health in [None, Some("none"), Some("unhealthy")] {
+            let mut summary =
+                serde_json::json!({"State": "exited", "Status": "Exited (1) 5 seconds ago"});
+            if let Some(health) = health {
+                summary["Health"] = serde_json::json!({"Status": health});
+            }
+            let summary = serde_json::from_value(summary).unwrap();
+            let mut record = container_record(&summary);
+            enrich_record(&mut record, &inspection);
+            assert_eq!(record.state(), ContainerState::Exited);
+            assert_eq!(record.health(), ContainerHealth::Unspecified);
+            assert_eq!(record.exit_code, Some(1));
         }
     }
 
