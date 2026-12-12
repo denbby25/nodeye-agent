@@ -134,11 +134,11 @@ fn target_changed() -> OperationResult {
     )
 }
 
-pub(crate) async fn replace(
+pub(crate) async fn replace<F: Future<Output = ()>>(
     client: &Docker,
     target: &str,
     plan: Replacement,
-    mut step: impl FnMut(OperationPhase, &str),
+    mut step: impl FnMut(OperationPhase, &'static str) -> F,
     expires: Instant,
 ) -> OperationResult {
     let Some(replace_by) = cutoff(expires, RECOVERY_BUDGET) else {
@@ -177,7 +177,7 @@ pub(crate) async fn replace(
         if remaining.is_zero() {
             return timed_out_before_replacement();
         }
-        step(OperationPhase::Stopping, "Stopping the original container");
+        step(OperationPhase::Stopping, "Stopping the original container").await;
         // Stopping can take longer than the common Docker client deadline when
         // the container has a longer graceful shutdown period.
         let stop_client = client.clone().with_timeout(remaining.max(client.timeout()));
@@ -195,7 +195,8 @@ pub(crate) async fn replace(
                 step(
                     OperationPhase::Recreating,
                     "Checking the original container",
-                );
+                )
+                .await;
                 return recover(
                     expires,
                     code,
@@ -228,7 +229,8 @@ pub(crate) async fn replace(
         step(
             OperationPhase::Recreating,
             "Creating the replacement container",
-        );
+        )
+        .await;
         rename(client, target, &backup)
             .await
             .map_err(|_| "Docker could not rename the original container.")?;
@@ -251,7 +253,8 @@ pub(crate) async fn replace(
             step(
                 OperationPhase::Starting,
                 "Starting the replacement container",
-            );
+            )
+            .await;
             client
                 .start_container(id, None)
                 .await
@@ -260,7 +263,8 @@ pub(crate) async fn replace(
         step(
             OperationPhase::Verifying,
             "Checking the replacement container state",
-        );
+        )
+        .await;
         let verified = if start_replacement {
             wait_for_state(client, id, true).await
                 && (!plan.self_update || agent_stays_running(client, id).await)
@@ -286,7 +290,8 @@ pub(crate) async fn replace(
         step(
             OperationPhase::Recreating,
             "Restoring the original container",
-        );
+        )
+        .await;
         let mut outcome = recover(
             expires,
             code,
@@ -563,6 +568,9 @@ mod tests {
     ) -> impl IntoResponse {
         let mut fixture = fixture.lock().await;
         let empty = (StatusCode::NO_CONTENT, String::new());
+        if uri.path().ends_with("/_ping") {
+            return (StatusCode::OK, "OK".into());
+        }
         let path = uri.path().replace(ORIGINAL, "original");
         match (method, path.as_str()) {
             (Method::POST, "/images/create") => {
@@ -656,7 +664,14 @@ mod tests {
             start: true,
             self_update: false,
         };
-        let outcome = replace(&client, ORIGINAL, plan, |_, _| {}, expires).await;
+        let outcome = replace(
+            &client,
+            ORIGINAL,
+            plan,
+            |_, _| std::future::ready(()),
+            expires,
+        )
+        .await;
         server.abort();
         assert_eq!(outcome.outcome(), OperationOutcome::Failed);
         let error = outcome.error.unwrap();
@@ -763,12 +778,13 @@ mod tests {
                 .await
                 .unwrap()
         );
-        drop(agent);
-
         let job = worker::Job {
             id,
             database: database.clone(),
             expires: SystemTime::now() + RECOVERY_BUDGET + Duration::from_secs(20),
+        };
+        let handoff = worker::Handoff {
+            handoff_sequence: 3,
             plan: Replacement {
                 name: "service".into(),
                 reference: "example:latest".into(),
@@ -779,14 +795,60 @@ mod tests {
                 self_update: true,
             },
         };
-        assert_eq!(
-            worker::run(job, socket.to_str().unwrap()).await,
-            ExitCode::SUCCESS
+        let id_text = id.to_string();
+        let worker_task =
+            tokio::spawn(async move { worker::run(job, socket.to_str().unwrap()).await });
+        time::timeout(Duration::from_secs(5), async {
+            while !agent.worker_is_ready(&id_text).await.unwrap() {
+                time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(fixture.lock().await.original_running);
+        let event = crate::remote_docker::progress_event(
+            &id_text,
+            handoff.handoff_sequence,
+            OperationPhase::Recreating,
+            "Handing off to the replacement worker",
         );
+        assert!(
+            agent
+                .release_worker(&serde_json::to_vec(&handoff).unwrap(), &event)
+                .await
+                .unwrap()
+        );
+        drop(agent);
+        assert_eq!(worker_task.await.unwrap(), ExitCode::SUCCESS);
+        let socket = directory.path().join("docker.sock");
         let next_agent = Repository::open(&database, 30).await.unwrap();
         let client =
             Docker::connect_with_unix(socket.to_str().unwrap(), 30, API_DEFAULT_VERSION).unwrap();
-        let result = wait_for_result(&client, &next_agent, id, Instant::now()).await;
+        let operation_id = id.to_string();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
+        let mut reporter = Reporter::new(&operation_id, &sender);
+        let result = wait_for_result(&client, &next_agent, &mut reporter, Instant::now()).await;
+        let mut messages = Vec::new();
+        while let Ok(frame) = receiver.try_recv() {
+            use nodeye_agent::protocol::{agent_frame::Payload, container_operation_event::Event};
+            let Some(Payload::Operation(event)) = frame.payload else {
+                panic!("Expected an operation event");
+            };
+            let Some(Event::Progress(progress)) = event.event else {
+                panic!("Expected operation progress");
+            };
+            messages.push((event.sequence, progress.message));
+        }
+        assert_eq!(
+            messages,
+            [
+                (3, "Handing off to the replacement worker".into()),
+                (4, "Stopping the original container".into()),
+                (5, "Creating the replacement container".into()),
+                (6, "Starting the replacement container".into()),
+                (7, "Checking the replacement container state".into()),
+            ]
+        );
         assert_eq!(result.outcome(), OperationOutcome::Succeeded);
         assert_eq!(result.replacement_docker_id.as_deref(), Some("replacement"));
         assert!(fixture.lock().await.original_removed);

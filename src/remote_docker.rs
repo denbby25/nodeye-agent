@@ -354,23 +354,28 @@ impl RemoteDocker {
             return;
         };
         if let Ok(Some((request, state))) = self.repository.operation(&id).await {
+            let mut reporter = Reporter::new(&id, &sender);
             let outcome = match state {
                 Some(bytes) => {
+                    reporter.replay(&self.repository).await;
                     OperationResult::decode(bytes.as_slice()).unwrap_or_else(|_| unknown())
                 }
-                None => self.read_interrupted(&id, &request).await,
+                None => self.read_interrupted(&request, &mut reporter).await,
             };
             drop(_permit);
             let _ = sender.send(operation_frame(id, outcome)).await;
         }
     }
 
-    async fn read_interrupted(&self, id: &str, request: &[u8]) -> OperationResult {
-        if let (Ok(request), Ok(client), Ok(id)) = (
-            ExecuteContainerOperation::decode(request),
-            self.client(),
-            Uuid::parse_str(id),
-        ) && request.action() == ContainerAction::PullAndRecreateRunning
+    async fn read_interrupted(
+        &self,
+        request: &[u8],
+        reporter: &mut Reporter<'_>,
+    ) -> OperationResult {
+        reporter.replay(&self.repository).await;
+        if let (Ok(request), Ok(client)) =
+            (ExecuteContainerOperation::decode(request), self.client())
+            && request.action() == ContainerAction::PullAndRecreateRunning
             && let Some(deadline) = request
                 .deadline
                 .and_then(|stamp| SystemTime::try_from(stamp).ok())
@@ -379,7 +384,7 @@ impl RemoteDocker {
             return recreate::wait_for_result(
                 &client,
                 &self.repository,
-                id,
+                reporter,
                 time::Instant::now() + remaining.min(Duration::from_secs(285)),
             )
             .await;
@@ -404,9 +409,10 @@ impl RemoteDocker {
                         "The operation ID is already in use.",
                     ),
                     Ok(Some((_, Some(previous)))) => {
+                        reporter.replay(&self.repository).await;
                         OperationResult::decode(previous.as_slice()).unwrap_or_else(|_| unknown())
                     }
-                    Ok(Some((previous, None))) => self.read_interrupted(id, &previous).await,
+                    Ok(Some((previous, None))) => self.read_interrupted(&previous, reporter).await,
                     _ => unknown(),
                 };
             }
@@ -569,6 +575,18 @@ impl RemoteDocker {
                     "Nodeye could not identify the agent container for a safe replacement.",
                 );
             }
+            if let (Some(owner), Ok(id)) = (owner, Uuid::parse_str(&request.operation_id)) {
+                return recreate::launch(
+                    &client,
+                    &self.repository,
+                    (&self.database_path, Path::new(&self.socket)),
+                    (owner, id),
+                    (target, current, request.automatic),
+                    reporter,
+                    expires,
+                )
+                .await;
+            }
             let plan = match recreate::prepare(
                 &client,
                 target,
@@ -584,18 +602,6 @@ impl RemoteDocker {
                 Ok(None) => return success(),
                 Err(outcome) => return *outcome,
             };
-            if let (Some(owner), Ok(id)) = (owner, Uuid::parse_str(&request.operation_id)) {
-                return recreate::launch(
-                    &client,
-                    &self.repository,
-                    (&self.database_path, Path::new(&self.socket)),
-                    (owner, id),
-                    plan,
-                    reporter,
-                    expires,
-                )
-                .await;
-            }
             // A native agent is already independent of the Docker containers it manages.
             return recreate::replace(
                 &client,
@@ -603,6 +609,7 @@ impl RemoteDocker {
                 plan,
                 |phase, message| {
                     reporter.step(phase, message);
+                    std::future::ready(())
                 },
                 expires,
             )
@@ -797,19 +804,45 @@ impl<'a> Reporter<'a> {
         }
     }
 
+    pub(crate) fn operation_id(&self) -> &str {
+        self.id
+    }
+
+    pub(crate) fn next_sequence(&self) -> u64 {
+        self.sequence + 1
+    }
+
+    pub(crate) async fn replay(&mut self, repository: &Repository) {
+        let Ok(events) = repository.operation_progress(self.id, self.sequence).await else {
+            return;
+        };
+        for event in events {
+            let sequence = event.sequence;
+            if !matches!(
+                time::timeout(
+                    Duration::from_secs(2),
+                    self.sender.send(AgentFrame {
+                        payload: Some(Payload::Operation(event)),
+                    }),
+                )
+                .await,
+                Ok(Ok(()))
+            ) {
+                break;
+            }
+            self.sequence = sequence;
+        }
+    }
+
     pub fn step(&mut self, phase: OperationPhase, message: &str) {
         self.sequence += 1;
         let _ = self.sender.try_send(AgentFrame {
-            payload: Some(Payload::Operation(ContainerOperationEvent {
-                operation_id: self.id.to_owned(),
-                sequence: self.sequence,
-                observed_at: Some(Timestamp::from(SystemTime::now())),
-                event: Some(OperationEvent::Progress(OperationProgress {
-                    phase: phase as i32,
-                    message: message.into(),
-                    ..Default::default()
-                })),
-            })),
+            payload: Some(Payload::Operation(progress_event(
+                self.id,
+                self.sequence,
+                phase,
+                message,
+            ))),
         });
     }
 
@@ -828,6 +861,24 @@ impl<'a> Reporter<'a> {
                 })),
             })),
         });
+    }
+}
+
+pub(crate) fn progress_event(
+    id: &str,
+    sequence: u64,
+    phase: OperationPhase,
+    message: &str,
+) -> ContainerOperationEvent {
+    ContainerOperationEvent {
+        operation_id: id.into(),
+        sequence,
+        observed_at: Some(Timestamp::from(SystemTime::now())),
+        event: Some(OperationEvent::Progress(OperationProgress {
+            phase: phase as i32,
+            message: message.into(),
+            ..Default::default()
+        })),
     }
 }
 

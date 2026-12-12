@@ -3,7 +3,7 @@ pub(crate) use activity::{PROCESS_SAMPLE_INTERVAL_MILLIS, ProcessReading, Proces
 
 use std::{collections::VecDeque, io, path::Path, time::Duration};
 
-use nodeye_agent::protocol::{DockerPruneResult, MetricBatch};
+use nodeye_agent::protocol::{ContainerOperationEvent, DockerPruneResult, MetricBatch};
 use prost::Message;
 use prost_types::Timestamp;
 use sqlx::{
@@ -71,6 +71,59 @@ impl Repository {
         id: &str,
     ) -> Result<Option<(Vec<u8>, Option<Vec<u8>>)>, sqlx::Error> {
         operation(&self.pool, id).await
+    }
+
+    pub async fn worker_is_ready(&self, id: &str) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT worker_ready FROM container_operation WHERE id=? AND result IS NULL",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map(Option::unwrap_or_default)
+    }
+
+    pub async fn release_worker(
+        &self,
+        handoff: &[u8],
+        event: &ContainerOperationEvent,
+    ) -> Result<bool, sqlx::Error> {
+        let mut transaction = self.pool.begin().await?;
+        let updated = sqlx::query(
+            "UPDATE container_operation SET worker_handoff=?
+             WHERE id=? AND worker_ready AND worker_handoff IS NULL AND result IS NULL",
+        )
+        .bind(handoff)
+        .bind(&event.operation_id)
+        .execute(&mut *transaction)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Ok(false);
+        }
+        save_operation_progress(&mut *transaction, event).await?;
+        transaction.commit().await?;
+        Ok(true)
+    }
+
+    pub async fn operation_progress(
+        &self,
+        id: &str,
+        after: u64,
+    ) -> Result<Vec<ContainerOperationEvent>, sqlx::Error> {
+        sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT event FROM container_operation_progress
+             WHERE operation_id=? AND sequence>? ORDER BY sequence",
+        )
+        .bind(id)
+        .bind(after as i64)
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(|bytes| {
+            ContainerOperationEvent::decode(bytes.as_slice())
+                .map_err(|error| sqlx::Error::Decode(Box::new(error)))
+        })
+        .collect()
     }
 
     pub async fn finish_operation(&self, id: &str, result: &[u8]) -> Result<(), sqlx::Error> {
@@ -215,16 +268,56 @@ pub(crate) async fn operation(
         .await
 }
 
+pub(crate) async fn mark_worker_ready(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Error> {
+    let updated = sqlx::query(
+        "UPDATE container_operation SET worker_ready=TRUE
+         WHERE id=? AND NOT worker_ready AND result IS NULL",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(updated.rows_affected() == 1)
+}
+
+pub(crate) async fn worker_handoff(
+    pool: &SqlitePool,
+    id: &str,
+) -> Result<Option<Option<Vec<u8>>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT worker_handoff FROM container_operation WHERE id=? AND result IS NULL",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub(crate) async fn save_operation_progress<'a>(
+    connection: impl sqlx::SqliteExecutor<'a>,
+    event: &ContainerOperationEvent,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO container_operation_progress (operation_id, sequence, event) VALUES (?,?,?)",
+    )
+    .bind(&event.operation_id)
+    .bind(event.sequence as i64)
+    .bind(event.encode_to_vec())
+    .execute(connection)
+    .await?;
+    Ok(())
+}
+
 pub(crate) async fn finish_operation(
     pool: &SqlitePool,
     id: &str,
     result: &[u8],
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE container_operation SET result=? WHERE id=? AND result IS NULL")
-        .bind(result)
-        .bind(id)
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "UPDATE container_operation SET result=?,worker_handoff=NULL WHERE id=? AND result IS NULL",
+    )
+    .bind(result)
+    .bind(id)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
