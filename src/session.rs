@@ -19,7 +19,7 @@ use nodeye_agent::protocol::{
     self as wire, AgentFrame, AgentHello, Capability, Heartbeat, MetricBatch, agent_frame::Payload,
     agent_gateway_client::AgentGatewayClient, server_frame,
 };
-use nodeye_monitoring::charts::MAX_PARALLEL_HISTORY_READS;
+use nodeye_monitoring::charts::{MAX_PARALLEL_DOCKER_HISTORY_READS, MAX_PARALLEL_HISTORY_READS};
 use prost::Message;
 use prost_types::Timestamp;
 use tokio::{sync::mpsc, time};
@@ -88,6 +88,7 @@ pub async fn run(
         Capability::MetricHistory,
         Capability::MetricHistorySeries,
         Capability::ParallelMetricHistory,
+        Capability::ParallelDockerMetricHistory,
         Capability::DockerPrune,
         Capability::DockerPruneJournal,
         Capability::ImageUpdateCheck,
@@ -421,10 +422,14 @@ async fn drive(
                     }
                     Some(server_frame::Payload::ReadMetricHistory(request)) => {
                         while history.try_join_next().is_some() {}
-                        let parallel = request.fields() == wire::MetricHistoryFields::Host
-                            && request.series() != wire::MetricHistorySeries::Unspecified;
-                        if history.is_empty() || (parallel && parallel_history && history.len() < MAX_PARALLEL_HISTORY_READS) {
-                            parallel_history = parallel;
+                        let limit = match (request.fields(), request.series()) {
+                            (_, wire::MetricHistorySeries::Unspecified) => 1,
+                            (wire::MetricHistoryFields::Host, _) => MAX_PARALLEL_HISTORY_READS,
+                            (wire::MetricHistoryFields::Docker, _) => MAX_PARALLEL_DOCKER_HISTORY_READS,
+                            _ => 1,
+                        };
+                        if history.is_empty() || (parallel_history && history.len() < limit) {
+                            parallel_history = limit > 1;
                             let tail = telemetry.history_tail(&request);
                             history.spawn(send_history(repository.clone(), history_sender.clone(), request, tail));
                         } else {
