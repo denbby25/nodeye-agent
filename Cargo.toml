@@ -58,3 +58,7 @@ x509-parser = "0.18"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nvml-wrapper = "0.13.0"
+perf-event = { package = "perf-event2", version = "0.7.4" }
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+plist = { version = "1.10.5", default-features = false }

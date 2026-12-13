@@ -5,6 +5,7 @@
 !Cargo.lock
 !build.rs
 !src/*.rs
+!src/gpu/i915.rs
 !src/gpu/nvidia.rs
 !src/recreate/worker.rs
 !src/repository/activity.rs

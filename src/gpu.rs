@@ -1,3 +1,7 @@
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod apple;
+#[cfg(target_os = "linux")]
+mod i915;
 #[cfg(target_os = "linux")]
 mod nvidia;
 
@@ -36,6 +40,8 @@ impl GpuSampler {
             collector: Arc::new(Mutex::new(Collector {
                 sys,
                 energy: BTreeMap::new(),
+                #[cfg(target_os = "linux")]
+                i915: i915::Collector::default(),
                 #[cfg(target_os = "linux")]
                 nvidia: nvidia::Collector::default(),
             })),
@@ -131,6 +137,8 @@ struct Collector {
     sys: PathBuf,
     energy: BTreeMap<String, (Instant, u64)>,
     #[cfg(target_os = "linux")]
+    i915: i915::Collector,
+    #[cfg(target_os = "linux")]
     nvidia: nvidia::Collector,
 }
 
@@ -138,6 +146,8 @@ impl Collector {
     fn read(&mut self) -> Vec<GpuMetrics> {
         let mut previous_energy = std::mem::take(&mut self.energy);
         let mut readings = Vec::new();
+        #[cfg(target_os = "linux")]
+        self.i915.prune();
         if let Ok(sys) = self.sys.canonicalize() {
             for card in entries(&sys.join("class/drm")) {
                 if !is_card(&card) {
@@ -159,6 +169,8 @@ impl Collector {
         }
         #[cfg(target_os = "linux")]
         readings.extend(self.nvidia.read(&self.sys));
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        readings.extend(apple::read());
         readings
     }
 
@@ -187,6 +199,14 @@ impl Collector {
             });
         let utilization_percent =
             read_number(&device.join("gpu_busy_percent")).filter(|v| (0.0..=100.0).contains(v));
+        #[cfg(target_os = "linux")]
+        let utilization_percent = utilization_percent.or_else(|| {
+            if vendor == "0x8086" {
+                self.i915.utilization(&self.sys, device, slot)
+            } else {
+                None
+            }
+        });
         let hwmon_root = device.join("hwmon");
         let hwmon = entries(&hwmon_root).find(|entry| {
             matches!(
@@ -258,7 +278,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_idle_gpu_from_a_mounted_sysfs_layout() -> std::io::Result<()> {
+    fn reads_native_amdgpu_metrics_from_mounted_sysfs() -> std::io::Result<()> {
         let temp = tempfile::tempdir()?;
         let sys = temp.path();
         let device = sys.join("devices/pci0000:00/0000:00:02.0");
@@ -273,6 +293,7 @@ mod tests {
         fs::write(device.join("mem_info_vram_used"), "256\n")?;
         fs::write(hwmon.join("name"), "amdgpu\n")?;
         fs::write(hwmon.join("temp1_input"), "57500\n")?;
+        fs::write(hwmon.join("power1_average"), "12750000\n")?;
 
         let sampler = GpuSampler::new(sys.to_path_buf());
         let gpu = sampler
@@ -286,7 +307,7 @@ mod tests {
         assert_eq!(gpu.utilization_percent, Some(0.0));
         assert_eq!(gpu.temperature_celsius, Some(57.5));
         assert_eq!(gpu.memory.unwrap().used_bytes, 256);
-        assert_eq!(gpu.power_watts, None);
+        assert_eq!(gpu.power_watts, Some(12.75));
         Ok(())
     }
 

@@ -28,6 +28,8 @@
 !/src/uptime/
 !/src/uptime/checks/
 !/src/*.rs
+!/src/gpu/apple.rs
+!/src/gpu/i915.rs
 !/src/gpu/nvidia.rs
 !/src/recreate/worker.rs
 !/src/repository/activity.rs
