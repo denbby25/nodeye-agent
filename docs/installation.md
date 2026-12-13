@@ -80,7 +80,7 @@ Verify the connection in the console. For unattended operation, configure your s
 
 ## GPU monitoring
 
-On Linux, the agent reads the utilization, VRAM, temperature, and power readings available from the native `amdgpu` driver. In Docker, keep the full read-only `/sys:/host/sys:ro` mount. The driver determines which readings are available.
+On Linux, the agent collects the utilization, VRAM, temperature, and power readings available from supported drivers. In Docker, keep the full read-only `/sys:/host/sys:ro` mount for AMD and Intel devices. For NVIDIA, make the GPU devices and the driver's NVML library visible to the agent. The driver and device determine which readings are available.
 
 For Intel `i915` devices without a sysfs utilization reading, the agent uses the busiest GPU engine over each sample interval. Grant the agent access to system-wide performance counters. With a Docker Engine that supports `PERFMON`, add this to the agent service and recreate the container with the updated image.
 

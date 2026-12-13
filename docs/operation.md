@@ -20,7 +20,7 @@ Connection retries identify whether the failure happened during connect, `OpenSe
 
 ## Uptime monitoring
 
-Choose an agent for each monitor in the server console. HTTP, DNS, and other checks use that agent's network and DNS. An agent keeps running its latest assignments during a connection interruption and can replay up to 512 unacknowledged results after reconnecting. During a graceful shutdown, it saves those results beside its SQLite database and restores them at startup for the same enrollment. Monitor results and alerts are stored in the server's SQLite files.
+Choose an agent for each monitor in the server console. HTTP, DNS, and other checks use that agent's network and DNS. An agent keeps running its latest assignments during a connection interruption and can replay up to 512 unacknowledged results after reconnecting. During a graceful shutdown, it saves those results beside its SQLite database and restores them at startup for the same enrollment. The connected self-hosted server or Cloud workspace stores monitor results and alerts.
 
 Monitor groups summarize active checks on the same agent. A group reports Down when any active member is down, Pending while member results are incomplete, and Up when all active members are up.
 
@@ -32,6 +32,8 @@ Monitor groups summarize active checks on the same agent. A group reports Down w
 ## Sampling
 
 Linux procfs supplies host CPU, memory, swap, uptime, and load averages. The agent reads interface IP addresses and network counters when host networking is enabled. Storage uses filesystem block counts for the host root and mounted local disks, or for explicitly configured paths. Docker inventory and stats come from the Docker Unix socket. Docker CPU telemetry includes both the Engine convention of 100% per logical core and the share of total host CPU capacity used by the server console. Working-set memory excludes reclaimable file cache where the Engine reports it. Rates use the elapsed time between usable observations, with no rate for the first reading or after a counter reset. Container metric absence and unavailable inventory are represented independently.
+
+On supported Linux hosts, the agent also collects process activity, temperature, and GPU readings. The native Apple Silicon agent reports GPU utilization. See the [GPU setup guide](installation.md#gpu-monitoring) for driver and container requirements.
 
 If a poll overruns its budget, the agent stores available readings and omits the rest. Missed cycles are skipped to avoid overlapping polls. Each minute’s transaction writes the buffered samples and prunes expired samples. Startup also prunes expired samples. A graceful shutdown flushes a partial minute. After a failed transaction the next flush retries the buffered samples, up to 120 samples in memory. Once that buffer fills, the oldest samples are dropped. An abrupt exit can lose samples still in memory. The `metric_batches.batch` column holds serialized `MetricBatch` messages.
 
