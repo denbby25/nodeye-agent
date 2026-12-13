@@ -1,3 +1,7 @@
+use std::{future::Future, time::Duration};
+
+use serde::{Deserialize, Serialize};
+
 use bollard::{
     Docker,
     errors::Error,
@@ -6,46 +10,47 @@ use bollard::{
         NetworkingConfig,
     },
     query_parameters::{
-        CreateContainerOptionsBuilder, CreateImageOptionsBuilder, RenameContainerOptionsBuilder,
+        CreateContainerOptionsBuilder, RemoveContainerOptionsBuilder, RenameContainerOptionsBuilder,
     },
 };
-use futures_util::TryStreamExt;
 use nodeye_agent::protocol::{DockerErrorCode, OperationOutcome, OperationPhase, OperationResult};
+use tokio::time::{self, Instant};
 use uuid::Uuid;
 
-use crate::remote_docker::{Reporter, result, success, unknown, wait_for_state};
+use crate::remote_docker::{Reporter, pull_image, result, success, wait_for_state};
 
-pub(crate) async fn run(
+mod worker;
+pub(crate) use worker::{WORKER_COMMAND, launch, wait_for_result, worker_main};
+
+const RECOVERY_BUDGET: Duration = Duration::from_secs(30);
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Replacement {
+    name: String,
+    reference: String,
+    original_image: Option<String>,
+    pulled_image: String,
+    running: bool,
+    start: bool,
+    self_update: bool,
+}
+
+pub(crate) async fn prepare(
     client: &Docker,
     target: &str,
     current: ContainerInspectResponse,
     automatic: bool,
+    self_update: bool,
     reporter: &mut Reporter<'_>,
-) -> OperationResult {
-    let Some(name) = current
-        .name
+    expires: Instant,
+) -> Result<Option<Replacement>, Box<OperationResult>> {
+    let name = container_name(&current).ok_or_else(unsupported)?;
+    let body = replacement_config(&current).ok_or_else(unsupported)?;
+    let image = body
+        .image
         .as_deref()
-        .map(|name| name.trim_start_matches('/'))
-        .filter(|name| !name.is_empty())
-    else {
-        return unsupported();
-    };
-    // Stopping the agent's own container would terminate the operation before it can replace it.
-    if automatic
-        && current
-            .config
-            .as_ref()
-            .and_then(|config| config.hostname.as_deref())
-            .is_some_and(|hostname| std::env::var("HOSTNAME").as_deref() == Ok(hostname))
-    {
-        return unsupported();
-    }
-    let Some(body) = replacement_config(&current) else {
-        return unsupported();
-    };
-    let Some(image) = body.image.as_deref().filter(|image| !image.is_empty()) else {
-        return unsupported();
-    };
+        .filter(|image| !image.is_empty())
+        .ok_or_else(unsupported)?;
     let reference = if image.contains('@')
         || image
             .rsplit('/')
@@ -56,128 +61,280 @@ pub(crate) async fn run(
     } else {
         format!("{image}:latest")
     };
+    // Reserve time for the detached worker and rollback before starting the pull.
+    let pull_by = cutoff(expires, RECOVERY_BUDGET + Duration::from_secs(20))
+        .ok_or_else(timed_out_before_replacement)?;
     reporter.step(OperationPhase::Pulling, "Pulling the configured image");
-    let pull = client.create_image(
-        Some(
-            CreateImageOptionsBuilder::new()
-                .from_image(&reference)
-                .build(),
-        ),
-        None,
-        None,
-    );
-    if pull.try_for_each(|_| async { Ok(()) }).await.is_err() {
-        return failed("Docker could not pull the configured image.");
+    match time::timeout_at(pull_by, pull_image(client, &reference, reporter)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(message)) => return Err(failed(&message).into()),
+        Err(_) => return Err(timed_out_before_replacement().into()),
     }
-    let Ok(latest) = client.inspect_container(target, None).await else {
-        return failed("Docker could not verify the original container after pulling the image.");
-    };
+    let latest = time::timeout_at(pull_by, client.inspect_container(target, None))
+        .await
+        .map_err(|_| timed_out_before_replacement())?
+        .map_err(|_| {
+            failed("Docker could not verify the original container after pulling the image.")
+        })?;
     if latest.id.as_deref() != Some(target)
         || latest.name != current.name
+        || latest.image != current.image
         || replacement_config(&latest).as_ref() != Some(&body)
     {
-        return result(
-            OperationOutcome::Rejected,
-            DockerErrorCode::TargetChanged,
-            "The original container changed while Docker was pulling the image.",
-        );
+        return Err(target_changed().into());
     }
-    if automatic {
-        if latest.state.as_ref().is_none_or(|state| {
-            state.paused == Some(true) || state.restarting == Some(true) || state.dead == Some(true)
-        }) {
-            return unsupported();
-        }
-        let Ok(pulled) = client.inspect_image(&reference).await else {
-            return failed("Docker could not verify the pulled image.");
-        };
-        if pulled.id.is_some() && pulled.id == latest.image {
-            return success();
-        }
+    let running = stable_running(&latest).ok_or_else(unsupported)?;
+    let pulled_image = time::timeout_at(pull_by, client.inspect_image(&reference))
+        .await
+        .map_err(|_| timed_out_before_replacement())?
+        .ok()
+        .and_then(|image| image.id)
+        .ok_or_else(|| failed("Docker could not verify the pulled image."))?;
+    if automatic && latest.image.as_ref() == Some(&pulled_image) {
+        return Ok(None);
     }
-    let running = latest
-        .state
-        .and_then(|state| state.running)
-        .unwrap_or(false);
-    let start_replacement = running || !automatic;
+    Ok(Some(Replacement {
+        name: name.to_owned(),
+        reference: image.to_owned(),
+        original_image: latest.image,
+        pulled_image,
+        running,
+        start: running || !automatic,
+        self_update,
+    }))
+}
+
+fn container_name(container: &ContainerInspectResponse) -> Option<&str> {
+    container
+        .name
+        .as_deref()
+        .map(|name| name.trim_start_matches('/'))
+        .filter(|name| !name.is_empty())
+}
+
+fn stable_running(container: &ContainerInspectResponse) -> Option<bool> {
+    let state = container.state.as_ref()?;
+    if [state.paused, state.restarting, state.dead].contains(&Some(true)) {
+        return None;
+    }
+    state.running
+}
+
+fn cutoff(expires: Instant, reserve: Duration) -> Option<Instant> {
+    expires
+        .checked_sub(reserve)
+        .filter(|cutoff| *cutoff > Instant::now())
+}
+
+fn target_changed() -> OperationResult {
+    result(
+        OperationOutcome::Rejected,
+        DockerErrorCode::TargetChanged,
+        "The original container changed while preparing the replacement.",
+    )
+}
+
+pub(crate) async fn replace<F: Future<Output = ()>>(
+    client: &Docker,
+    target: &str,
+    plan: Replacement,
+    mut step: impl FnMut(OperationPhase, &'static str) -> F,
+    expires: Instant,
+) -> OperationResult {
+    let Some(replace_by) = cutoff(expires, RECOVERY_BUDGET) else {
+        return timed_out_before_replacement();
+    };
+    let current = match time::timeout_at(replace_by, client.inspect_container(target, None)).await {
+        Ok(Ok(current)) => current,
+        Ok(Err(_)) => return failed("Docker could not inspect the original container."),
+        Err(_) => return timed_out_before_replacement(),
+    };
+    let Some(mut body) = replacement_config(&current) else {
+        return unsupported();
+    };
+    if current.id.as_deref() != Some(target)
+        || container_name(&current) != Some(plan.name.as_str())
+        || current.image != plan.original_image
+        || body.image.as_ref() != Some(&plan.reference)
+        || stable_running(&current) != Some(plan.running)
+    {
+        return target_changed();
+    }
+    // Docker assigns the new container its own hostname when no custom one is set.
+    if body
+        .hostname
+        .as_deref()
+        .is_some_and(|hostname| Some(hostname) == target.get(..12))
+    {
+        body.hostname = None;
+    }
+    let name = plan.name.as_str();
+    let running = plan.running;
+    let start_replacement = plan.start;
     let backup = format!("nodeye-backup-{}", Uuid::new_v4());
     if running {
-        reporter.step(OperationPhase::Stopping, "Stopping the original container");
-        if let Err(error) = client.stop_container(target, None).await {
-            return mutation_failure(error, "Docker could not stop the original container.");
+        let remaining = replace_by.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return timed_out_before_replacement();
         }
-    }
-
-    reporter.step(
-        OperationPhase::Recreating,
-        "Creating the replacement container",
-    );
-    if let Err(error) = rename(client, target, &backup).await {
-        if matches!(error, Error::DockerResponseServerError { .. }) && running {
-            let _ = client.start_container(target, None).await;
-        }
-        return mutation_failure(error, "Docker could not rename the original container.");
-    }
-    let options = CreateContainerOptionsBuilder::new().name(name).build();
-    let replacement = match client.create_container(Some(options), body).await {
-        Ok(container) => container.id,
-        Err(Error::DockerResponseServerError { .. }) => {
-            return rollback(client, target, name, None, running, reporter).await;
-        }
-        Err(_) => return unknown(),
-    };
-
-    if start_replacement {
-        reporter.step(
-            OperationPhase::Starting,
-            "Starting the replacement container",
-        );
-        match client.start_container(&replacement, None).await {
-            Ok(()) => {}
-            Err(Error::DockerResponseServerError { .. }) => {
-                return rollback(client, target, name, Some(&replacement), running, reporter).await;
+        step(OperationPhase::Stopping, "Stopping the original container").await;
+        // Stopping can take longer than the common Docker client deadline when
+        // the container has a longer graceful shutdown period.
+        let stop_client = client.clone().with_timeout(remaining.max(client.timeout()));
+        match time::timeout_at(replace_by, stop_client.stop_container(target, None)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(Error::DockerResponseServerError { .. })) => {
+                return failed("Docker could not stop the original container.");
             }
-            Err(_) => {
-                return OperationResult {
-                    replacement_docker_id: Some(replacement),
-                    ..unknown()
+            stopped => {
+                let code = if stopped.is_err() {
+                    DockerErrorCode::DeadlineExceeded
+                } else {
+                    DockerErrorCode::EngineFailure
                 };
+                step(
+                    OperationPhase::Recreating,
+                    "Checking the original container",
+                )
+                .await;
+                return recover(
+                    expires,
+                    code,
+                    "Docker did not confirm the original container stopped.",
+                    async {
+                        // Docker may finish stopping the container after the request ends.
+                        wait_for_state(client, target, false).await
+                            && restart_original(client, target).await
+                    },
+                )
+                .await;
             }
         }
     }
-    reporter.step(
-        OperationPhase::Verifying,
-        "Checking the replacement container state",
-    );
-    let verified = if start_replacement {
-        wait_for_state(client, &replacement, true).await
-    } else {
-        client
-            .inspect_container(&replacement, None)
+
+    let mut replacement = None;
+    let replaced = time::timeout_at(replace_by, async {
+        if plan.self_update
+            && !client
+                .inspect_container(target, None)
+                .await
+                .is_ok_and(|original| {
+                    original
+                        .state
+                        .is_some_and(|state| state.exit_code == Some(0))
+                })
+        {
+            return Err("The original agent did not confirm a clean shutdown.");
+        }
+        step(
+            OperationPhase::Recreating,
+            "Creating the replacement container",
+        )
+        .await;
+        rename(client, target, &backup)
             .await
-            .is_ok_and(|container| {
-                container
-                    .state
-                    .is_some_and(|state| state.running == Some(false))
-            })
-    };
-    if !verified {
-        return OperationResult {
-            replacement_docker_id: Some(replacement),
-            ..unknown()
+            .map_err(|_| "Docker could not rename the original container.")?;
+        let options = CreateContainerOptionsBuilder::new().name(name).build();
+        let created = client
+            .create_container(Some(options), body)
+            .await
+            .map_err(|_| "Docker could not create the replacement container.")?;
+        let id = replacement.insert(created.id);
+
+        let inspected = client
+            .inspect_container(id, None)
+            .await
+            .map_err(|_| "Docker could not inspect the replacement container.")?;
+        if inspected.image.as_ref() != Some(&plan.pulled_image) {
+            return Err("The image changed before Docker created the replacement container.");
+        }
+
+        if start_replacement {
+            step(
+                OperationPhase::Starting,
+                "Starting the replacement container",
+            )
+            .await;
+            client
+                .start_container(id, None)
+                .await
+                .map_err(|_| "Docker could not start the replacement container.")?;
+        }
+        step(
+            OperationPhase::Verifying,
+            "Checking the replacement container state",
+        )
+        .await;
+        let verified = if start_replacement {
+            wait_for_state(client, id, true).await
+                && (!plan.self_update || agent_stays_running(client, id).await)
+        } else {
+            inspected
+                .state
+                .is_some_and(|state| state.running == Some(false))
         };
+        verified
+            .then_some(())
+            .ok_or("Docker could not verify the replacement container state.")
+    })
+    .await;
+    let problem = match replaced {
+        Ok(Ok(())) => None,
+        Ok(Err(message)) => Some((DockerErrorCode::EngineFailure, message)),
+        Err(_) => Some((
+            DockerErrorCode::DeadlineExceeded,
+            "The container replacement timed out.",
+        )),
+    };
+    if let Some((code, message)) = problem {
+        step(
+            OperationPhase::Recreating,
+            "Restoring the original container",
+        )
+        .await;
+        let mut outcome = recover(
+            expires,
+            code,
+            message,
+            rollback(
+                client,
+                target,
+                name,
+                &backup,
+                replacement.as_deref(),
+                running,
+            ),
+        )
+        .await;
+        if outcome.outcome() == OperationOutcome::Unknown {
+            outcome.replacement_docker_id = replacement;
+        }
+        return outcome;
     }
     // Docker's default remove preserves volumes. Keep the replacement running
     // even if cleanup of the stopped original fails.
-    let cleanup = client.remove_container(target, None).await;
+    let cleanup = time::timeout_at(expires, client.remove_container(target, None)).await;
     let mut outcome = success();
-    if cleanup.is_err() {
-        outcome.error = failed("Docker kept the stopped original container.").error;
+    if !matches!(cleanup, Ok(Ok(()))) {
+        outcome.error =
+            failed("Docker did not confirm removal of the stopped original container.").error;
     }
     OperationResult {
-        replacement_docker_id: Some(replacement),
+        replacement_docker_id: replacement,
         ..outcome
     }
+}
+
+async fn agent_stays_running(client: &Docker, id: &str) -> bool {
+    // Give a new agent time to open its journal and detect immediate crash loops.
+    time::sleep(Duration::from_secs(4)).await;
+    client
+        .inspect_container(id, None)
+        .await
+        .is_ok_and(|container| {
+            stable_running(&container) == Some(true)
+                && container.restart_count.unwrap_or_default() == 0
+        })
 }
 
 fn replacement_config(current: &ContainerInspectResponse) -> Option<ContainerCreateBody> {
@@ -197,12 +354,22 @@ fn replacement_config(current: &ContainerInspectResponse) -> Option<ContainerCre
     }
     let mut body: ContainerCreateBody =
         serde_json::from_value(serde_json::to_value(config).ok()?).ok()?;
-    for mount in current
+    // Bollard decodes these Docker object keys into vectors in hash map order.
+    for entries in [&mut body.exposed_ports, &mut body.volumes]
+        .into_iter()
+        .flatten()
+    {
+        entries.sort_unstable();
+    }
+    let mut volume_mounts: Vec<_> = current
         .mounts
         .iter()
         .flatten()
         .filter(|mount| mount.typ == Some(MountPointTypeEnum::VOLUME))
-    {
+        .collect();
+    // Docker can list mounts in different orders. Keep generated bindings stable.
+    volume_mounts.sort_unstable_by_key(|&mount| mount.destination.as_deref());
+    for mount in volume_mounts {
         let destination = mount.destination.as_deref()?;
         let volume = mount.name.as_deref()?;
         if let Some(spec) = host
@@ -267,33 +434,74 @@ async fn rollback(
     client: &Docker,
     original: &str,
     name: &str,
+    backup: &str,
     replacement: Option<&str>,
     running: bool,
-    reporter: &mut Reporter<'_>,
-) -> OperationResult {
-    reporter.step(
-        OperationPhase::Recreating,
-        "Restoring the original container",
-    );
+) -> bool {
+    // Only remove the exact replacement Docker reported, preserving its volumes.
     if let Some(id) = replacement
-        && client.remove_container(id, None).await.is_err()
+        && !matches!(
+            client
+                .remove_container(
+                    id,
+                    Some(RemoveContainerOptionsBuilder::new().force(true).build())
+                )
+                .await,
+            Ok(())
+                | Err(Error::DockerResponseServerError {
+                    status_code: 404,
+                    ..
+                })
+        )
     {
-        return unknown();
+        return false;
     }
-    if rename(client, original, name).await.is_err()
-        || running && client.start_container(original, None).await.is_err()
+    let Ok(current) = client.inspect_container(original, None).await else {
+        return false;
+    };
+    match current
+        .name
+        .as_deref()
+        .map(|name| name.trim_start_matches('/'))
     {
-        return unknown();
+        Some(actual) if actual == name => {}
+        Some(actual) if actual == backup && rename(client, original, name).await.is_ok() => {}
+        _ => return false,
     }
-    failed("The replacement failed. The original container was restored.")
+    !running || restart_original(client, original).await
 }
 
-fn mutation_failure(error: Error, message: &str) -> OperationResult {
-    if matches!(error, Error::DockerResponseServerError { .. }) {
-        failed(message)
+async fn restart_original(client: &Docker, original: &str) -> bool {
+    client.start_container(original, None).await.is_ok()
+        && wait_for_state(client, original, true).await
+}
+
+async fn recover(
+    expires: Instant,
+    code: DockerErrorCode,
+    message: &str,
+    restore: impl Future<Output = bool>,
+) -> OperationResult {
+    let (outcome, recovery) = if matches!(time::timeout_at(expires, restore).await, Ok(true)) {
+        (
+            OperationOutcome::Failed,
+            "The original container was restored.",
+        )
     } else {
-        unknown()
-    }
+        (
+            OperationOutcome::Unknown,
+            "Nodeye could not confirm recovery. Check the containers before retrying.",
+        )
+    };
+    result(outcome, code, &format!("{message} {recovery}"))
+}
+
+fn timed_out_before_replacement() -> OperationResult {
+    result(
+        OperationOutcome::Failed,
+        DockerErrorCode::DeadlineExceeded,
+        "The update timed out before the original container was stopped or replaced.",
+    )
 }
 
 fn unsupported() -> OperationResult {
@@ -310,4 +518,340 @@ fn failed(message: &str) -> OperationResult {
         DockerErrorCode::EngineFailure,
         message,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{future::pending, process::ExitCode, sync::Arc, time::SystemTime};
+
+    use axum::{
+        Router,
+        extract::State,
+        http::{Method, StatusCode, Uri},
+        response::IntoResponse,
+    };
+    use bollard::API_DEFAULT_VERSION;
+    use nodeye_agent::protocol::{ContainerAction, ExecuteContainerOperation};
+    use prost::Message;
+    use serde_json::json;
+    use tokio::{net::UnixListener, sync::Mutex};
+
+    use super::*;
+    use crate::repository::Repository;
+
+    const ORIGINAL: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    struct DockerFixture {
+        name: String,
+        original_running: bool,
+        block_create: bool,
+        create_requested: bool,
+        replacement_removed: bool,
+        original_removed: bool,
+        replacement_runs: bool,
+    }
+
+    impl DockerFixture {
+        fn original(&self) -> serde_json::Value {
+            json!({
+                "Id": ORIGINAL, "Name": self.name,
+                "Config": {"Image": "example:latest"}, "HostConfig": {},
+                "State": {"Running": self.original_running, "ExitCode": 0}
+            })
+        }
+    }
+
+    async fn docker_request(
+        State(fixture): State<Arc<Mutex<DockerFixture>>>,
+        method: Method,
+        uri: Uri,
+    ) -> impl IntoResponse {
+        let mut fixture = fixture.lock().await;
+        let empty = (StatusCode::NO_CONTENT, String::new());
+        if uri.path().ends_with("/_ping") {
+            return (StatusCode::OK, "OK".into());
+        }
+        let path = uri.path().replace(ORIGINAL, "original");
+        match (method, path.as_str()) {
+            (Method::POST, "/images/create") => {
+                (StatusCode::OK, "{\"status\":\"Pulled\"}\n".into())
+            }
+            (Method::GET, "/containers/original/json") => {
+                (StatusCode::OK, fixture.original().to_string())
+            }
+            (Method::POST, "/containers/original/stop") => {
+                fixture.original_running = false;
+                empty
+            }
+            (Method::POST, "/containers/original/rename") => {
+                let name = uri.query().unwrap().strip_prefix("name=").unwrap();
+                fixture.name = format!("/{name}");
+                empty
+            }
+            (Method::DELETE, "/containers/original") => {
+                assert!(!fixture.original_running);
+                fixture.original_removed = true;
+                empty
+            }
+            (Method::POST, "/containers/create") => {
+                assert!(!fixture.original_running);
+                assert!(fixture.name.starts_with("/nodeye-backup-"));
+                fixture.create_requested = true;
+                if fixture.block_create {
+                    drop(fixture);
+                    pending().await
+                } else {
+                    (
+                        StatusCode::CREATED,
+                        json!({"Id": "replacement", "Warnings": []}).to_string(),
+                    )
+                }
+            }
+            (Method::POST, "/containers/replacement/start") => empty,
+            (Method::GET, "/containers/replacement/json") => (
+                StatusCode::OK,
+                json!({"Id": "replacement", "Image": "sha256:pulled",
+                    "State": {"Running": fixture.replacement_runs, "ExitCode": 1}})
+                .to_string(),
+            ),
+            (Method::DELETE, "/containers/replacement") => {
+                let query = uri.query().unwrap();
+                assert!(query.split('&').any(|option| option == "force=true"));
+                assert!(query.split('&').any(|option| option == "v=false"));
+                fixture.replacement_removed = true;
+                empty
+            }
+            (Method::POST, "/containers/original/start") => {
+                assert_eq!(fixture.name, "/service");
+                assert!(fixture.block_create || fixture.replacement_removed);
+                fixture.original_running = true;
+                empty
+            }
+            _ => (StatusCode::NOT_FOUND, String::new()),
+        }
+    }
+
+    async fn assert_original_restored(
+        block_create: bool,
+        time_to_replace: Duration,
+        code: DockerErrorCode,
+    ) {
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = directory.path().join("docker.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let client =
+            Docker::connect_with_unix(socket.to_str().unwrap(), 30, API_DEFAULT_VERSION).unwrap();
+        let fixture = Arc::new(Mutex::new(DockerFixture {
+            name: "/service".into(),
+            original_running: true,
+            block_create,
+            create_requested: false,
+            replacement_removed: false,
+            original_removed: false,
+            replacement_runs: false,
+        }));
+        let router = Router::new()
+            .fallback(docker_request)
+            .with_state(fixture.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let expires = Instant::now() + time_to_replace + RECOVERY_BUDGET;
+        let plan = Replacement {
+            name: "service".into(),
+            reference: "example:latest".into(),
+            original_image: None,
+            pulled_image: "sha256:pulled".into(),
+            running: true,
+            start: true,
+            self_update: false,
+        };
+        let outcome = replace(
+            &client,
+            ORIGINAL,
+            plan,
+            |_, _| std::future::ready(()),
+            expires,
+        )
+        .await;
+        server.abort();
+        assert_eq!(outcome.outcome(), OperationOutcome::Failed);
+        let error = outcome.error.unwrap();
+        assert_eq!(error.code(), code);
+        assert!(
+            error
+                .message
+                .ends_with("The original container was restored.")
+        );
+        let restored = fixture.lock().await;
+        assert!(restored.create_requested);
+        assert_eq!(restored.name, "/service");
+        assert!(restored.original_running);
+        assert_eq!(restored.replacement_removed, !block_create);
+        assert!(!restored.original_removed);
+    }
+
+    #[test]
+    fn replacement_config_is_stable_across_inspections() {
+        let inspect = json!({
+            "Config": {
+                "Image": "example:latest",
+                "ExposedPorts": {"443/tcp": {}, "53/udp": {}, "80/tcp": {}},
+                "Volumes": {"/logs": {}, "/cache": {}}
+            },
+            "HostConfig": {"Binds": ["settings:/settings:ro"]},
+            "Mounts": [
+                {"Type": "volume", "Name": "log-data", "Destination": "/logs", "RW": true},
+                {"Type": "volume", "Name": "cache-data", "Destination": "/cache", "RW": false}
+            ]
+        });
+        let first: ContainerInspectResponse = serde_json::from_value(inspect.clone()).unwrap();
+        let mut second: ContainerInspectResponse = serde_json::from_value(inspect).unwrap();
+        second.mounts.as_mut().unwrap().reverse();
+
+        let body = replacement_config(&first).unwrap();
+        assert!(replacement_config(&second).as_ref() == Some(&body));
+        assert_eq!(body.exposed_ports.unwrap(), ["443/tcp", "53/udp", "80/tcp"]);
+        assert_eq!(body.volumes.unwrap(), ["/cache", "/logs"]);
+        assert_eq!(
+            body.host_config.unwrap().binds.unwrap(),
+            [
+                "settings:/settings:ro",
+                "cache-data:/cache:ro",
+                "log-data:/logs:rw"
+            ]
+        );
+
+        second.mounts.as_mut().unwrap()[0].rw = Some(true);
+        assert!(replacement_config(&first) != replacement_config(&second));
+    }
+
+    #[tokio::test]
+    async fn replacement_exiting_after_start_restores_original() {
+        assert_original_restored(
+            false,
+            Duration::from_secs(15),
+            DockerErrorCode::EngineFailure,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn replacement_timeout_leaves_time_to_restore_original() {
+        assert_original_restored(
+            true,
+            Duration::from_secs(1),
+            DockerErrorCode::DeadlineExceeded,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn detached_worker_records_self_update_for_the_next_agent_process() {
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = directory.path().join("docker.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let fixture = Arc::new(Mutex::new(DockerFixture {
+            name: "/service".into(),
+            original_running: true,
+            block_create: false,
+            create_requested: false,
+            replacement_removed: false,
+            original_removed: false,
+            replacement_runs: true,
+        }));
+        let router = Router::new()
+            .fallback(docker_request)
+            .with_state(fixture.clone());
+        let daemon = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let database = directory.path().join("agent.sqlite3");
+        let id = Uuid::new_v4();
+        let operation = ExecuteContainerOperation {
+            operation_id: id.to_string(),
+            expected_docker_id: ORIGINAL.into(),
+            action: ContainerAction::PullAndRecreateRunning.into(),
+            ..Default::default()
+        };
+        let agent = Repository::open(&database, 30).await.unwrap();
+        assert!(
+            agent
+                .claim_operation(&operation.operation_id, &operation.encode_to_vec())
+                .await
+                .unwrap()
+        );
+        let job = worker::Job {
+            id,
+            database: database.clone(),
+            expires: SystemTime::now() + RECOVERY_BUDGET + Duration::from_secs(20),
+        };
+        let handoff = worker::Handoff {
+            handoff_sequence: 3,
+            plan: Replacement {
+                name: "service".into(),
+                reference: "example:latest".into(),
+                original_image: None,
+                pulled_image: "sha256:pulled".into(),
+                running: true,
+                start: true,
+                self_update: true,
+            },
+        };
+        let id_text = id.to_string();
+        let worker_task =
+            tokio::spawn(async move { worker::run(job, socket.to_str().unwrap()).await });
+        time::timeout(Duration::from_secs(5), async {
+            while !agent.worker_is_ready(&id_text).await.unwrap() {
+                time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(fixture.lock().await.original_running);
+        let event = crate::remote_docker::progress_event(
+            &id_text,
+            handoff.handoff_sequence,
+            OperationPhase::Recreating,
+            "Handing off to the replacement worker",
+        );
+        assert!(
+            agent
+                .release_worker(&serde_json::to_vec(&handoff).unwrap(), &event)
+                .await
+                .unwrap()
+        );
+        drop(agent);
+        assert_eq!(worker_task.await.unwrap(), ExitCode::SUCCESS);
+        let socket = directory.path().join("docker.sock");
+        let next_agent = Repository::open(&database, 30).await.unwrap();
+        let client =
+            Docker::connect_with_unix(socket.to_str().unwrap(), 30, API_DEFAULT_VERSION).unwrap();
+        let operation_id = id.to_string();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
+        let mut reporter = Reporter::new(&operation_id, &sender);
+        let result = wait_for_result(&client, &next_agent, &mut reporter, Instant::now()).await;
+        let mut messages = Vec::new();
+        while let Ok(frame) = receiver.try_recv() {
+            use nodeye_agent::protocol::{agent_frame::Payload, container_operation_event::Event};
+            let Some(Payload::Operation(event)) = frame.payload else {
+                panic!("Expected an operation event");
+            };
+            let Some(Event::Progress(progress)) = event.event else {
+                panic!("Expected operation progress");
+            };
+            messages.push((event.sequence, progress.message));
+        }
+        assert_eq!(
+            messages,
+            [
+                (3, "Handing off to the replacement worker".into()),
+                (4, "Stopping the original container".into()),
+                (5, "Creating the replacement container".into()),
+                (6, "Starting the replacement container".into()),
+                (7, "Checking the replacement container state".into()),
+            ]
+        );
+        assert_eq!(result.outcome(), OperationOutcome::Succeeded);
+        assert_eq!(result.replacement_docker_id.as_deref(), Some("replacement"));
+        assert!(fixture.lock().await.original_removed);
+        daemon.abort();
+    }
 }

@@ -78,6 +78,33 @@ sudo env NODEYE_AGENT_CONFIG=/etc/nodeye/agent.toml \
 
 Verify the connection in the console. For unattended operation, configure your service manager to run the same binary and environment and restart it on failure. SIGINT and SIGTERM flush pending samples before exit.
 
+## GPU monitoring
+
+On Linux, the agent collects the utilization, VRAM, temperature, and power readings available from supported drivers. In Docker, keep the full read-only `/sys:/host/sys:ro` mount for AMD and Intel devices. For NVIDIA, make the GPU devices and the driver's NVML library visible to the agent. The driver and device determine which readings are available.
+
+For Intel `i915` devices without a sysfs utilization reading, the agent uses the busiest GPU engine over each sample interval. Grant the agent access to system-wide performance counters. With a Docker Engine that supports `PERFMON`, add this to the agent service and recreate the container with the updated image.
+
+```yaml
+services:
+  agent:
+    cap_add:
+      - PERFMON
+```
+
+If you use a custom seccomp profile, allow `perf_event_open` for the agent. Native Linux installations can run the agent under a service account with `CAP_PERFMON`.
+
+## Apple Silicon GPU monitoring
+
+Build and run the agent directly on the Mac using its pinned Rust toolchain. Enroll the Mac with a separate token. The native agent collects Apple M-series GPU utilization from the macOS I/O Registry. The Linux Docker image runs inside a VM and only sees devices exposed to that VM.
+
+```sh
+cargo build --release --locked
+NODEYE_AGENT_SERVER_KEY_FILE="$PWD/secrets/enrollment_key" \
+  ./target/release/nodeye-agent
+```
+
+Set `NODEYE_AGENT_SERVER_URL` for a self-hosted server. The Apple Silicon GPU publishes utilization. CPU, memory, disk I/O, and network counters that rely on Linux procfs or sysfs are unavailable on native macOS.
+
 ## Troubleshooting
 
 | Symptom | What to check |

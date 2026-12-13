@@ -13,21 +13,24 @@ use bollard::{
     errors::Error::RequestTimeoutError,
     models::{
         ContainerCpuStats, ContainerInspectResponse, ContainerStatsResponse, ContainerSummary,
-        EndpointSettings,
+        EndpointSettings, EventMessage,
     },
     query_parameters::{EventsOptions, ListContainersOptions, StatsOptions},
 };
 use futures_util::{StreamExt, stream};
 use nodeye_agent::protocol::{
     BlockIoMetrics, ContainerAddress, ContainerHealth, ContainerMetrics, ContainerRecord,
-    ContainerState, DockerHost, DockerResources, InterfaceMetrics, InventorySnapshot,
-    MemoryMetrics, PublishedPort,
+    ContainerState, DiskRates, DockerEvent, DockerHost, DockerResources, InterfaceMetrics,
+    InventorySnapshot, MemoryMetrics, PublishedPort,
 };
 use prost::Message;
 use prost_types::Timestamp;
 use tokio::task::JoinHandle;
 
-use crate::{config::Config, docker_resources, network::NetworkSample};
+use crate::{
+    config::Config, docker_identity, docker_resources, network::NetworkSample,
+    repository::Repository,
+};
 
 const MAX_INVENTORY_PAYLOAD: usize = 512 * 1024 - 16;
 const EVENT_RETRY_INTERVAL: Duration = Duration::from_secs(5);
@@ -37,6 +40,7 @@ struct Counters {
     started_at: Option<Timestamp>,
     cpu: Option<CpuCounters>,
     network: Option<NetworkSample>,
+    disk: Option<(BlockIoMetrics, Instant)>,
 }
 
 #[derive(Clone, Copy)]
@@ -61,6 +65,7 @@ pub(crate) struct DockerSampler {
     host: Option<DockerHost>,
     inventory_changed: Arc<AtomicBool>,
     events_task: Option<JoinHandle<()>>,
+    repository: Repository,
     next_events_attempt: tokio::time::Instant,
     resources: Option<DockerResources>,
     resources_task: Option<JoinHandle<DockerResources>>,
@@ -75,8 +80,74 @@ pub(crate) struct DockerSampler {
     last_error: Option<String>,
 }
 
+impl Drop for DockerSampler {
+    fn drop(&mut self) {
+        if let Some(task) = &self.events_task {
+            task.abort();
+        }
+    }
+}
+
+fn changes_inventory(action: &str) -> bool {
+    matches!(
+        action,
+        "create"
+            | "destroy"
+            | "rename"
+            | "delete"
+            | "tag"
+            | "untag"
+            | "pull"
+            | "load"
+            | "import"
+            | "prune"
+            | "connect"
+            | "disconnect"
+            | "mount"
+            | "unmount"
+    )
+}
+
+fn docker_event(event: EventMessage) -> Option<(i64, DockerEvent)> {
+    let action = event.action?;
+    // Exec events can embed command arguments. The activity list needs only resource changes.
+    if action.starts_with("exec_") || action.is_empty() {
+        return None;
+    }
+    let resource_type = event.typ?.to_string();
+    let nanos = event
+        .time_nano
+        .filter(|value| *value > 0)
+        .or_else(|| event.time?.checked_mul(1_000_000_000))
+        .filter(|value| *value > 0)?;
+    let (resource_id, name) = event.actor.map_or_else(
+        || (String::new(), String::new()),
+        |mut actor| {
+            let name = actor
+                .attributes
+                .as_mut()
+                .and_then(|attributes| attributes.remove("name"));
+            (actor.id.unwrap_or_default(), name.unwrap_or_default())
+        },
+    );
+    Some((
+        nanos,
+        DockerEvent {
+            observed_at_millis: nanos / 1_000_000,
+            resource_type,
+            action: action.chars().take(64).collect(),
+            resource_id: resource_id.chars().take(128).collect(),
+            name: name.chars().take(160).collect(),
+        },
+    ))
+}
+
 impl DockerSampler {
-    pub fn new(config: &Config, inventory_changed: Arc<AtomicBool>) -> Self {
+    pub fn new(
+        config: &Config,
+        inventory_changed: Arc<AtomicBool>,
+        repository: Repository,
+    ) -> Self {
         Self {
             socket: config.docker_socket.to_string_lossy().into_owned(),
             concurrency: config.docker_concurrency,
@@ -84,6 +155,7 @@ impl DockerSampler {
             host: None,
             inventory_changed,
             events_task: None,
+            repository,
             next_events_attempt: tokio::time::Instant::now(),
             resources: None,
             resources_task: None,
@@ -125,6 +197,7 @@ impl DockerSampler {
         if self.last_error.take().is_some() {
             log::info!("Docker inventory collection resumed");
         }
+        containers.retain(|item| !docker_identity::is_worker(item.labels.as_ref()));
         self.watch_events();
         if self.inventory_changed.swap(false, Ordering::Relaxed) {
             self.next_resources = tokio::time::Instant::now();
@@ -190,6 +263,7 @@ impl DockerSampler {
                         record.image_reference.clone_from(reference);
                     }
                     enrich_record(record, inspection);
+                    record.nodeye_agent |= docker_identity::inspected_agent(inspection);
                 }
                 if let Some(stats) = stats {
                     let previous = self.previous.get(&record.docker_id);
@@ -319,42 +393,30 @@ impl DockerSampler {
         };
         self.next_events_attempt = now + EVENT_RETRY_INTERVAL;
         let changed = self.inventory_changed.clone();
+        let repository = self.repository.clone();
         self.events_task = Some(tokio::spawn(async move {
-            let filters = HashMap::from([
-                (
-                    "type".into(),
-                    ["container", "image", "volume", "network"]
-                        .map(str::to_owned)
-                        .to_vec(),
-                ),
-                (
-                    "event".into(),
-                    [
-                        "create",
-                        "destroy",
-                        "rename",
-                        "delete",
-                        "tag",
-                        "untag",
-                        "pull",
-                        "load",
-                        "import",
-                        "prune",
-                        "connect",
-                        "disconnect",
-                        "mount",
-                        "unmount",
-                    ]
+            let filters = HashMap::from([(
+                "type".into(),
+                ["container", "image", "volume", "network"]
                     .map(str::to_owned)
                     .to_vec(),
-                ),
-            ]);
+            )]);
             let mut events = client.events(Some(EventsOptions {
                 filters: Some(filters),
                 ..Default::default()
             }));
-            while let Some(Ok(_)) = events.next().await {
-                changed.store(true, Ordering::Relaxed);
+            let mut storage_failed = false;
+            while let Some(Ok(message)) = events.next().await {
+                if message.action.as_deref().is_some_and(changes_inventory) {
+                    changed.store(true, Ordering::Relaxed);
+                }
+                if let Some((nanos, event)) = docker_event(message) {
+                    let result = repository.store_docker_event(nanos, &event).await;
+                    if !storage_failed && let Err(error) = &result {
+                        log::warn!("Could not record Docker events: {error}");
+                    }
+                    storage_failed = result.is_err();
+                }
             }
         }));
     }
@@ -474,15 +536,36 @@ fn container_state(container: &ContainerSummary) -> ContainerState {
     }
 }
 
-fn container_record(container: &ContainerSummary) -> ContainerRecord {
+fn container_health(container: &ContainerSummary) -> ContainerHealth {
+    // Docker can report unhealthy when it shuts down a container's health monitor.
+    if container_state(container) != ContainerState::Running {
+        return ContainerHealth::Unspecified;
+    }
+
     use bollard::models::ContainerSummaryHealthStatusEnum as Health;
-    let health = match container.health.as_ref().and_then(|health| health.status) {
+    match container.health.as_ref().and_then(|health| health.status) {
         Some(Health::HEALTHY) => ContainerHealth::Healthy,
         Some(Health::UNHEALTHY) => ContainerHealth::Unhealthy,
         Some(Health::STARTING) => ContainerHealth::Starting,
         Some(Health::NONE) => ContainerHealth::None,
-        _ => ContainerHealth::Unspecified,
-    };
+        _ => {
+            // Older Docker APIs report health only in the summary status text.
+            let suffix = container
+                .status
+                .as_deref()
+                .and_then(|status| status.rsplit_once(" ("))
+                .and_then(|(_, suffix)| suffix.strip_suffix(')'));
+            match suffix {
+                Some("healthy") => ContainerHealth::Healthy,
+                Some("unhealthy") => ContainerHealth::Unhealthy,
+                Some("health: starting") => ContainerHealth::Starting,
+                _ => ContainerHealth::Unspecified,
+            }
+        }
+    }
+}
+
+fn container_record(container: &ContainerSummary) -> ContainerRecord {
     let mut ports: Vec<_> = container
         .ports
         .iter()
@@ -509,8 +592,13 @@ fn container_record(container: &ContainerSummary) -> ContainerRecord {
             .unwrap_or_default(),
         image_reference: container.image.clone().unwrap_or_default(),
         image_id: container.image_id.clone().unwrap_or_default(),
+        nodeye_agent: docker_identity::is_agent(
+            container.id.as_deref(),
+            container.image.as_deref(),
+            container.labels.as_ref(),
+        ),
         state: container_state(container).into(),
-        health: health.into(),
+        health: container_health(container).into(),
         ports,
         addresses: container
             .network_settings
@@ -614,34 +702,6 @@ fn enrich_record(record: &mut ContainerRecord, inspection: &ContainerInspectResp
     {
         record.exit_code = i32::try_from(code).ok();
     }
-    if record.health() != ContainerHealth::Unspecified {
-        return;
-    }
-
-    use bollard::models::HealthStatusEnum as Health;
-    let health = match inspection
-        .state
-        .as_ref()
-        .and_then(|state| state.health.as_ref())
-        .and_then(|health| health.status)
-    {
-        Some(Health::HEALTHY) => ContainerHealth::Healthy,
-        Some(Health::UNHEALTHY) => ContainerHealth::Unhealthy,
-        Some(Health::STARTING) => ContainerHealth::Starting,
-        Some(Health::NONE) => ContainerHealth::None,
-        _ => match inspection
-            .config
-            .as_ref()
-            .and_then(|config| config.healthcheck.as_ref())
-            .and_then(|check| check.test.as_ref())
-            .and_then(|test| test.first())
-            .map(String::as_str)
-        {
-            None | Some("NONE" | "") => ContainerHealth::None,
-            _ => ContainerHealth::Unspecified,
-        },
-    };
-    record.health = health.into();
 }
 
 fn has_stats(state: ContainerState) -> bool {
@@ -683,6 +743,7 @@ fn container_metrics(
 ) -> (ContainerMetrics, Counters) {
     let started_at = record.started_at;
     let previous = previous.filter(|old| old.started_at == started_at);
+    let now = Instant::now();
     let cpu = stats.cpu_stats.as_ref().and_then(cpu_counters);
     let host_cpu_percent = cpu
         .zip(previous.and_then(|old| old.cpu))
@@ -699,8 +760,36 @@ fn container_metrics(
                 })
             })
             .collect();
-        NetworkSample::new(Instant::now(), interfaces)
+        NetworkSample::new(now, interfaces)
     });
+    let block_io = stats
+        .blkio_stats
+        .and_then(|stats| stats.io_service_bytes_recursive)
+        .map(|entries| {
+            let mut metrics = BlockIoMetrics::default();
+            let mut available = false;
+            for entry in entries {
+                match (entry.op.as_deref(), entry.value) {
+                    (Some(op), Some(value)) if op.eq_ignore_ascii_case("read") => {
+                        metrics.read_bytes = metrics.read_bytes.saturating_add(value);
+                        available = true;
+                    }
+                    (Some(op), Some(value)) if op.eq_ignore_ascii_case("write") => {
+                        metrics.write_bytes = metrics.write_bytes.saturating_add(value);
+                        available = true;
+                    }
+                    _ => {}
+                }
+            }
+            (metrics, available)
+        });
+    let disk = block_io
+        .filter(|(_, available)| *available)
+        .map(|(counters, _)| (counters, now));
+    let disk_io = disk
+        .as_ref()
+        .zip(previous.and_then(|old| old.disk.as_ref()))
+        .and_then(|(current, previous)| disk_rates(current, previous));
     let metrics = ContainerMetrics {
         docker_id: record.docker_id.clone(),
         name: (!record.name.is_empty()).then(|| record.name.clone()),
@@ -728,24 +817,8 @@ fn container_metrics(
         network: network
             .as_ref()
             .map(|network| network.metrics(previous.and_then(|old| old.network.as_ref()))),
-        block_io: stats
-            .blkio_stats
-            .and_then(|stats| stats.io_service_bytes_recursive)
-            .map(|entries| {
-                let mut metrics = BlockIoMetrics::default();
-                for entry in entries {
-                    match (entry.op.as_deref(), entry.value) {
-                        (Some(op), Some(value)) if op.eq_ignore_ascii_case("read") => {
-                            metrics.read_bytes = metrics.read_bytes.saturating_add(value)
-                        }
-                        (Some(op), Some(value)) if op.eq_ignore_ascii_case("write") => {
-                            metrics.write_bytes = metrics.write_bytes.saturating_add(value)
-                        }
-                        _ => {}
-                    }
-                }
-                metrics
-            }),
+        block_io: block_io.map(|(counters, _)| counters),
+        disk_io,
         observed_at: stats.read.and_then(|value| value.parse().ok()),
     };
     (
@@ -754,8 +827,25 @@ fn container_metrics(
             started_at,
             cpu,
             network,
+            disk,
         },
     )
+}
+
+fn disk_rates(
+    (current, time): &(BlockIoMetrics, Instant),
+    (previous, previous_time): &(BlockIoMetrics, Instant),
+) -> Option<DiskRates> {
+    let seconds = time.checked_duration_since(*previous_time)?.as_secs_f64();
+    if seconds == 0.0 {
+        return None;
+    }
+    Some(DiskRates {
+        read_bytes_per_second: current.read_bytes.checked_sub(previous.read_bytes)? as f64
+            / seconds,
+        write_bytes_per_second: current.write_bytes.checked_sub(previous.write_bytes)? as f64
+            / seconds,
+    })
 }
 
 fn cpu_counters(stats: &ContainerCpuStats) -> Option<CpuCounters> {
@@ -785,11 +875,13 @@ mod tests {
 
     use axum::{Json, Router, routing::get};
     use bollard::{API_DEFAULT_VERSION, Docker, models::ContainerSummary};
-    use nodeye_agent::protocol::{DockerHost, DockerResources};
+    use nodeye_agent::protocol::{
+        BlockIoMetrics, ContainerHealth, ContainerState, DockerHost, DockerResources,
+    };
     use prost_types::Timestamp;
     use tokio::{net::UnixListener, time::Instant};
 
-    use super::{CpuCounters, DockerSampler, container_record, enrich_record};
+    use super::{CpuCounters, DockerSampler, container_record, disk_rates, enrich_record};
     use crate::config::Config;
 
     #[test]
@@ -820,6 +912,58 @@ mod tests {
         assert_eq!(record.addresses[0].ip, "172.24.0.2");
     }
 
+    #[test]
+    fn docker_inventory_reads_health_from_modern_and_legacy_summaries() {
+        for (status, structured, expected) in [
+            ("Up 5 seconds (unhealthy)", None, ContainerHealth::Unhealthy),
+            ("Up 5 seconds (healthy)", None, ContainerHealth::Healthy),
+            (
+                "Up 5 seconds (health: starting)",
+                None,
+                ContainerHealth::Starting,
+            ),
+            ("Up 5 seconds", None, ContainerHealth::Unspecified),
+            (
+                "Up 5 seconds (unhealthy)",
+                Some("healthy"),
+                ContainerHealth::Healthy,
+            ),
+            (
+                "Up 5 seconds (unhealthy)",
+                Some("none"),
+                ContainerHealth::None,
+            ),
+        ] {
+            let mut json = serde_json::json!({"State": "running", "Status": status});
+            if let Some(health) = structured {
+                json["Health"] = serde_json::json!({"Status": health});
+            }
+            let summary = serde_json::from_value(json).unwrap();
+            assert_eq!(container_record(&summary).health(), expected, "{status}");
+        }
+    }
+
+    #[test]
+    fn stopped_container_does_not_report_health() {
+        let inspection = serde_json::from_value(serde_json::json!({
+            "State": {"Status": "exited", "ExitCode": 1, "Health": {"Status": "unhealthy"}}
+        }))
+        .unwrap();
+        for health in [None, Some("none"), Some("unhealthy")] {
+            let mut summary =
+                serde_json::json!({"State": "exited", "Status": "Exited (1) 5 seconds ago"});
+            if let Some(health) = health {
+                summary["Health"] = serde_json::json!({"Status": health});
+            }
+            let summary = serde_json::from_value(summary).unwrap();
+            let mut record = container_record(&summary);
+            enrich_record(&mut record, &inspection);
+            assert_eq!(record.state(), ContainerState::Exited);
+            assert_eq!(record.health(), ContainerHealth::Unspecified);
+            assert_eq!(record.exit_code, Some(1));
+        }
+    }
+
     #[tokio::test]
     async fn inventory_timeout_preserves_client_and_refresh_schedule() {
         let directory = tempfile::tempdir_in("/tmp").unwrap();
@@ -840,7 +984,11 @@ mod tests {
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let mut sampler = DockerSampler::new(&Config::default(), Arc::default());
+        let repository =
+            crate::repository::Repository::open(&directory.path().join("agent.sqlite"), 30)
+                .await
+                .unwrap();
+        let mut sampler = DockerSampler::new(&Config::default(), Arc::default(), repository);
         sampler.socket = socket.to_str().unwrap().into();
         sampler.client =
             Some(Docker::connect_with_unix(&sampler.socket, 1, API_DEFAULT_VERSION).unwrap());
@@ -894,5 +1042,29 @@ mod tests {
         assert_eq!(after.host_percent_since(before), Some(25.0));
         assert_eq!(before.host_percent_since(after), None);
         assert_eq!(after.host_percent_since(after), None);
+    }
+
+    #[test]
+    fn docker_disk_rates_use_elapsed_time_and_skip_counter_resets() {
+        let time = std::time::Instant::now();
+        let before = (
+            BlockIoMetrics {
+                read_bytes: 1000,
+                write_bytes: 500,
+            },
+            time,
+        );
+        let after = (
+            BlockIoMetrics {
+                read_bytes: 6000,
+                write_bytes: 3500,
+            },
+            time + Duration::from_secs(2),
+        );
+        let rates = disk_rates(&after, &before).unwrap();
+        assert_eq!(rates.read_bytes_per_second, 2500.0);
+        assert_eq!(rates.write_bytes_per_second, 1500.0);
+        assert!(disk_rates(&after, &after).is_none());
+        assert!(disk_rates(&(before.0, after.1 + Duration::from_secs(1)), &after).is_none());
     }
 }

@@ -1,17 +1,20 @@
 use std::{
     collections::HashMap,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use bollard::{
-    API_DEFAULT_VERSION, Docker, errors::Error as DockerClientError,
-    models::ContainerInspectResponse, query_parameters::LogsOptions,
+    API_DEFAULT_VERSION, Docker,
+    errors::Error as DockerClientError,
+    models::{ContainerInspectResponse, CreateImageInfo},
+    query_parameters::{CreateImageOptionsBuilder, LogsOptions},
 };
-use futures_util::{StreamExt, TryStreamExt};
+use futures_util::StreamExt;
 use nodeye_agent::protocol::{
     AgentFrame, CheckImageUpdate, ConsoleChannel, ConsoleChunk, ContainerAction, ContainerLogChunk,
     ContainerLogEvent, ContainerOperationEvent, DockerError, DockerErrorCode, DockerPrune,
@@ -29,10 +32,14 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::{config::Config, docker_resources, image_updates, recreate, repository::Repository};
+use crate::{
+    config::Config, docker_identity, docker_resources, image_updates, recreate,
+    repository::Repository,
+};
 
 pub struct RemoteDocker {
     socket: String,
+    database_path: PathBuf,
     repository: Repository,
     inventory_changed: Arc<AtomicBool>,
     execution: Arc<Semaphore>,
@@ -47,6 +54,7 @@ impl RemoteDocker {
     ) -> Self {
         Self {
             socket: config.docker_socket.to_string_lossy().into_owned(),
+            database_path: config.database_path.clone(),
             repository,
             inventory_changed,
             execution: Arc::new(Semaphore::new(1)),
@@ -225,11 +233,7 @@ impl RemoteDocker {
             let _permit = permit;
             let id = request.operation_id.clone();
             log::info!("Started Docker operation {id}");
-            let mut reporter = Reporter {
-                id: &id,
-                sender: &sender,
-                sequence: 0,
-            };
+            let mut reporter = Reporter::new(&id, &sender);
             let outcome = service.perform(request, &mut reporter).await;
             let code = outcome.error.as_ref().map(|error| error.code());
             match outcome.outcome() {
@@ -240,11 +244,7 @@ impl RemoteDocker {
                     "Docker operation {id} ended with {state:?} (Docker error: {code:?})"
                 ),
             }
-            let _ = time::timeout(
-                Duration::from_secs(2),
-                sender.send(operation_frame(id, outcome)),
-            )
-            .await;
+            let _ = sender.send(operation_frame(id, outcome)).await;
         });
     }
 
@@ -353,12 +353,43 @@ impl RemoteDocker {
         else {
             return;
         };
-        if let Ok(Some((_, state))) = self.repository.operation(&id).await {
-            let outcome = state
-                .and_then(|bytes| OperationResult::decode(bytes.as_slice()).ok())
-                .unwrap_or_else(unknown);
-            let _ = sender.try_send(operation_frame(id, outcome));
+        if let Ok(Some((request, state))) = self.repository.operation(&id).await {
+            let mut reporter = Reporter::new(&id, &sender);
+            let outcome = match state {
+                Some(bytes) => {
+                    reporter.replay(&self.repository).await;
+                    OperationResult::decode(bytes.as_slice()).unwrap_or_else(|_| unknown())
+                }
+                None => self.read_interrupted(&request, &mut reporter).await,
+            };
+            drop(_permit);
+            let _ = sender.send(operation_frame(id, outcome)).await;
         }
+    }
+
+    async fn read_interrupted(
+        &self,
+        request: &[u8],
+        reporter: &mut Reporter<'_>,
+    ) -> OperationResult {
+        reporter.replay(&self.repository).await;
+        if let (Ok(request), Ok(client)) =
+            (ExecuteContainerOperation::decode(request), self.client())
+            && request.action() == ContainerAction::PullAndRecreateRunning
+            && let Some(deadline) = request
+                .deadline
+                .and_then(|stamp| SystemTime::try_from(stamp).ok())
+            && let Ok(remaining) = deadline.duration_since(SystemTime::now())
+        {
+            return recreate::wait_for_result(
+                &client,
+                &self.repository,
+                reporter,
+                time::Instant::now() + remaining.min(Duration::from_secs(285)),
+            )
+            .await;
+        }
+        unknown()
     }
 
     async fn perform(
@@ -378,8 +409,10 @@ impl RemoteDocker {
                         "The operation ID is already in use.",
                     ),
                     Ok(Some((_, Some(previous)))) => {
+                        reporter.replay(&self.repository).await;
                         OperationResult::decode(previous.as_slice()).unwrap_or_else(|_| unknown())
                     }
+                    Ok(Some((previous, None))) => self.read_interrupted(&previous, reporter).await,
                     _ => unknown(),
                 };
             }
@@ -394,11 +427,13 @@ impl RemoteDocker {
         }
         let outcome = self.call_docker(&request, reporter).await;
         self.inventory_changed.store(true, Ordering::Relaxed);
-        if self
-            .repository
-            .finish_operation(id, &outcome.encode_to_vec())
-            .await
-            .is_err()
+        // A lost worker response may still be written by the detached process.
+        if outcome.outcome() != OperationOutcome::Unknown
+            && self
+                .repository
+                .finish_operation(id, &outcome.encode_to_vec())
+                .await
+                .is_err()
         {
             log::error!("Could not store the result of Docker operation {id}");
             return unknown();
@@ -488,6 +523,20 @@ impl RemoteDocker {
                 );
             }
         };
+        let labels = current
+            .config
+            .as_ref()
+            .and_then(|config| config.labels.as_ref());
+        if docker_identity::is_worker(labels)
+            || (matches!(action, ContainerAction::Stop | ContainerAction::Remove)
+                && docker_identity::inspected_agent(&current))
+        {
+            return result(
+                OperationOutcome::Rejected,
+                DockerErrorCode::PolicyDenied,
+                "This action is unavailable for a Nodeye agent or its replacement worker.",
+            );
+        }
         if let Some(reference) = &request.image_reference {
             if current.config.and_then(|config| config.image).as_ref() != Some(reference) {
                 return result(
@@ -505,37 +554,66 @@ impl RemoteDocker {
             } else {
                 format!("{reference}:latest")
             };
-            let options = bollard::query_parameters::CreateImageOptionsBuilder::new()
-                .from_image(&tag)
-                .build();
             reporter.step(OperationPhase::Pulling, "Pulling the updated image");
-            return match time::timeout_at(
-                expires,
-                client
-                    .create_image(Some(options), None, None)
-                    .try_for_each(|_| async { Ok(()) }),
-            )
-            .await
-            {
+            return match time::timeout_at(expires, pull_image(&client, &tag, reporter)).await {
                 Ok(Ok(())) => success(),
-                Ok(Err(_)) => result(
+                Ok(Err(message)) => result(
                     OperationOutcome::Failed,
                     DockerErrorCode::EngineFailure,
-                    "Docker could not pull the updated image.",
+                    &message,
                 ),
                 Err(_) => unknown(),
             };
         }
         if recreate {
-            return match time::timeout_at(
+            let owner = docker_identity::own_id();
+            let self_update = owner == Some(target);
+            if owner.is_none() && docker_identity::inspected_agent(&current) {
+                return result(
+                    OperationOutcome::Rejected,
+                    DockerErrorCode::NotSupported,
+                    "Nodeye could not identify the agent container for a safe replacement.",
+                );
+            }
+            if let (Some(owner), Ok(id)) = (owner, Uuid::parse_str(&request.operation_id)) {
+                return recreate::launch(
+                    &client,
+                    &self.repository,
+                    (&self.database_path, Path::new(&self.socket)),
+                    (owner, id),
+                    (target, current, request.automatic),
+                    reporter,
+                    expires,
+                )
+                .await;
+            }
+            let plan = match recreate::prepare(
+                &client,
+                target,
+                current,
+                request.automatic,
+                self_update,
+                reporter,
                 expires,
-                recreate::run(&client, target, current, request.automatic, reporter),
             )
             .await
             {
-                Ok(outcome) => outcome,
-                Err(_) => unknown(),
+                Ok(Some(plan)) => plan,
+                Ok(None) => return success(),
+                Err(outcome) => return *outcome,
             };
+            // A native agent is already independent of the Docker containers it manages.
+            return recreate::replace(
+                &client,
+                target,
+                plan,
+                |phase, message| {
+                    reporter.step(phase, message);
+                    std::future::ready(())
+                },
+                expires,
+            )
+            .await;
         }
         if action == ContainerAction::Remove {
             return time::timeout_at(
@@ -717,21 +795,90 @@ pub(crate) struct Reporter<'a> {
     sequence: u64,
 }
 
-impl Reporter<'_> {
+impl<'a> Reporter<'a> {
+    pub(crate) fn new(id: &'a str, sender: &'a mpsc::Sender<AgentFrame>) -> Self {
+        Self {
+            id,
+            sender,
+            sequence: 0,
+        }
+    }
+
+    pub(crate) fn operation_id(&self) -> &str {
+        self.id
+    }
+
+    pub(crate) fn next_sequence(&self) -> u64 {
+        self.sequence + 1
+    }
+
+    pub(crate) async fn replay(&mut self, repository: &Repository) {
+        let Ok(events) = repository.operation_progress(self.id, self.sequence).await else {
+            return;
+        };
+        for event in events {
+            let sequence = event.sequence;
+            if !matches!(
+                time::timeout(
+                    Duration::from_secs(2),
+                    self.sender.send(AgentFrame {
+                        payload: Some(Payload::Operation(event)),
+                    }),
+                )
+                .await,
+                Ok(Ok(()))
+            ) {
+                break;
+            }
+            self.sequence = sequence;
+        }
+    }
+
     pub fn step(&mut self, phase: OperationPhase, message: &str) {
         self.sequence += 1;
+        let _ = self.sender.try_send(AgentFrame {
+            payload: Some(Payload::Operation(progress_event(
+                self.id,
+                self.sequence,
+                phase,
+                message,
+            ))),
+        });
+    }
+
+    pub fn output(&mut self, text: &str) {
+        self.sequence += 1;
+        let bytes = text.as_bytes();
+        let bytes = &bytes[..bytes.len().min(4096)];
         let _ = self.sender.try_send(AgentFrame {
             payload: Some(Payload::Operation(ContainerOperationEvent {
                 operation_id: self.id.to_owned(),
                 sequence: self.sequence,
                 observed_at: Some(Timestamp::from(SystemTime::now())),
-                event: Some(OperationEvent::Progress(OperationProgress {
-                    phase: phase as i32,
-                    message: message.into(),
-                    ..Default::default()
+                event: Some(OperationEvent::Output(ConsoleChunk {
+                    channel: ConsoleChannel::Stdout as i32,
+                    data: bytes.to_vec(),
                 })),
             })),
         });
+    }
+}
+
+pub(crate) fn progress_event(
+    id: &str,
+    sequence: u64,
+    phase: OperationPhase,
+    message: &str,
+) -> ContainerOperationEvent {
+    ContainerOperationEvent {
+        operation_id: id.into(),
+        sequence,
+        observed_at: Some(Timestamp::from(SystemTime::now())),
+        event: Some(OperationEvent::Progress(OperationProgress {
+            phase: phase as i32,
+            message: message.into(),
+            ..Default::default()
+        })),
     }
 }
 
@@ -764,4 +911,179 @@ pub(crate) async fn wait_for_state(client: &Docker, target: &str, running: bool)
         }
     }
     false
+}
+
+#[derive(Default)]
+pub(crate) struct PullOutput {
+    last: Option<String>,
+    last_at: Option<Instant>,
+}
+
+impl PullOutput {
+    fn observe(&mut self, now: Instant, line: &str) -> bool {
+        if self.last.as_deref() == Some(line) {
+            return false;
+        }
+        let terminal = [
+            "Pull complete",
+            "Already exists",
+            "Download complete",
+            "Verifying Checksum",
+        ]
+        .iter()
+        .any(|marker| line.contains(marker));
+        if !terminal
+            && self
+                .last_at
+                .is_some_and(|last| now.duration_since(last) < Duration::from_millis(100))
+        {
+            return false;
+        }
+        self.last = Some(line.to_owned());
+        self.last_at = Some(now);
+        true
+    }
+}
+
+pub(crate) async fn pull_image(
+    client: &Docker,
+    reference: &str,
+    reporter: &mut Reporter<'_>,
+) -> Result<(), String> {
+    let options = CreateImageOptionsBuilder::new()
+        .from_image(reference)
+        .build();
+    let mut stream = client.create_image(Some(options), None, None);
+    let mut output = PullOutput::default();
+    while let Some(item) = stream.next().await {
+        let info = item.map_err(|_| "Docker could not pull the image.".to_owned())?;
+        if let Some(message) = pull_error(&info) {
+            return Err(message);
+        }
+        if let Some(line) = pull_line(&info)
+            && output.observe(Instant::now(), &line)
+        {
+            reporter.output(&format!("{line}\n"));
+        }
+    }
+    Ok(())
+}
+
+fn human_bytes(bytes: i64) -> String {
+    if bytes <= 0 {
+        return "0B".into();
+    }
+    const UNITS: [&str; 5] = ["B", "kB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1000.0 && unit < UNITS.len() - 1 {
+        value /= 1000.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes}B")
+    } else {
+        format!("{value:.1}{}", UNITS[unit])
+    }
+}
+
+fn pull_line(info: &CreateImageInfo) -> Option<String> {
+    let status = info.status.as_deref()?.trim();
+    if status.is_empty() {
+        return None;
+    }
+    let layer = info
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let progress = info.progress_detail.as_ref().and_then(|detail| {
+        let current = detail.current.filter(|current| *current > 0)?;
+        Some(match detail.total.filter(|total| *total > 0) {
+            Some(total) => format!("{}/{}", human_bytes(current), human_bytes(total)),
+            None => human_bytes(current),
+        })
+    });
+    Some(match (layer, progress) {
+        (Some(layer), Some(progress)) => format!("{layer}: {status} {progress}"),
+        (Some(layer), None) => format!("{layer}: {status}"),
+        (None, Some(progress)) => format!("{status} {progress}"),
+        (None, None) => status.to_owned(),
+    })
+}
+
+fn pull_error(info: &CreateImageInfo) -> Option<String> {
+    info.error_detail.as_ref()?.message.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bollard::models::{CreateImageInfo, ErrorDetail, ProgressDetail};
+
+    #[test]
+    fn human_bytes_uses_decimal_units() {
+        assert_eq!(human_bytes(999), "999B");
+        assert_eq!(human_bytes(1_500), "1.5kB");
+        assert_eq!(human_bytes(12_300_000), "12.3MB");
+        assert_eq!(human_bytes(-1), "0B");
+    }
+
+    #[test]
+    fn pull_line_includes_layer_status_and_progress() {
+        let info = CreateImageInfo {
+            id: Some("3f4a2b1c".into()),
+            status: Some("Downloading".into()),
+            progress_detail: Some(ProgressDetail {
+                current: Some(12_300_000),
+                total: Some(45_600_000),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            pull_line(&info).as_deref(),
+            Some("3f4a2b1c: Downloading 12.3MB/45.6MB")
+        );
+    }
+
+    #[test]
+    fn pull_line_skips_empty_status_and_reports_errors() {
+        assert_eq!(pull_line(&CreateImageInfo::default()), None);
+        let failed = CreateImageInfo {
+            error_detail: Some(ErrorDetail {
+                message: Some("manifest unknown".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(pull_error(&failed).as_deref(), Some("manifest unknown"));
+    }
+
+    #[test]
+    fn pull_output_dedupes_and_throttles_but_keeps_terminal_lines() {
+        let base = std::time::Instant::now();
+        let mut output = PullOutput::default();
+        assert!(output.observe(base, "a: Downloading 1MB/2MB"));
+        assert!(!output.observe(base + Duration::from_millis(20), "a: Downloading 1MB/2MB"));
+        assert!(!output.observe(base + Duration::from_millis(20), "a: Downloading 2MB/2MB"));
+        assert!(output.observe(base + Duration::from_millis(120), "a: Downloading 2MB/2MB"));
+        assert!(output.observe(base + Duration::from_millis(130), "a: Pull complete"));
+    }
+
+    #[tokio::test]
+    async fn reporter_output_sends_a_console_chunk() {
+        let (sender, mut receiver) = mpsc::channel(4);
+        let mut reporter = Reporter::new("op", &sender);
+        reporter.output("hello\n");
+        let frame = receiver.recv().await.expect("frame");
+        let Some(Payload::Operation(event)) = frame.payload else {
+            panic!("operation frame");
+        };
+        assert_eq!(event.sequence, 1);
+        let Some(OperationEvent::Output(chunk)) = event.event else {
+            panic!("output chunk");
+        };
+        assert_eq!(chunk.channel, ConsoleChannel::Stdout as i32);
+        assert_eq!(chunk.data, b"hello\n");
+    }
 }

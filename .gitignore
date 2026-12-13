@@ -21,10 +21,18 @@
 !/docker/
 !/docker/agent.toml
 !/src/
+!/src/gpu/
+!/src/recreate/
+!/src/repository/
 !/src/session/
 !/src/uptime/
 !/src/uptime/checks/
 !/src/*.rs
+!/src/gpu/apple.rs
+!/src/gpu/i915.rs
+!/src/gpu/nvidia.rs
+!/src/recreate/worker.rs
+!/src/repository/activity.rs
 !/src/session/*.rs
 !/src/uptime/*.rs
 !/src/uptime/checks/*.rs
@@ -39,6 +47,9 @@
 !/docs/installation.md
 !/docs/configuration.md
 !/docs/operation.md
+!/docs/brand/
+!/docs/brand/logo-dark.png
+!/docs/brand/logo-light.png
 
 # Ignore local tooling and secret stores even inside source directories.
 .git/

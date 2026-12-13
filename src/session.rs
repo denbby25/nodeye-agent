@@ -1,4 +1,4 @@
-mod processes;
+pub(crate) mod processes;
 mod telemetry;
 
 use processes::Processes;
@@ -19,10 +19,11 @@ use nodeye_agent::protocol::{
     self as wire, AgentFrame, AgentHello, Capability, Heartbeat, MetricBatch, agent_frame::Payload,
     agent_gateway_client::AgentGatewayClient, server_frame,
 };
+use nodeye_monitoring::charts::{MAX_PARALLEL_DOCKER_HISTORY_READS, MAX_PARALLEL_HISTORY_READS};
 use prost::Message;
 use prost_types::Timestamp;
 use tokio::{sync::mpsc, time};
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 use tonic::{
     Request, Status, Streaming,
     metadata::{Ascii, MetadataMap, MetadataValue},
@@ -32,26 +33,41 @@ use uuid::Uuid;
 
 use crate::{config::Config, remote_docker::RemoteDocker, repository::Repository, uptime::Uptime};
 
+const HISTORY_SEND_TIMEOUT: Duration = Duration::from_secs(12);
+const HISTORY_READ_BUCKETS: i64 = 16;
+
 struct Services<'a> {
     remote: Arc<RemoteDocker>,
     uptime: Arc<Uptime>,
     host_proc: &'a Path,
 }
 
+fn outbound_frames() -> (
+    mpsc::Sender<AgentFrame>,
+    mpsc::Sender<AgentFrame>,
+    impl Stream<Item = AgentFrame>,
+) {
+    let (sender, receiver) = mpsc::channel(64);
+    let (history_sender, history_receiver) = mpsc::channel(4);
+    // A history burst must leave room for heartbeats and interactive replies.
+    let frames = ReceiverStream::new(receiver).merge(ReceiverStream::new(history_receiver));
+    (sender, history_sender, frames)
+}
+
 pub async fn run(
     config: &Config,
     repository: &Repository,
     telemetry: &Telemetry,
+    uptime: Arc<Uptime>,
     endpoint: Endpoint,
     authorization: MetadataValue<Ascii>,
-    enrollment: String,
+    enrollment: &str,
 ) {
     let remote = Arc::new(RemoteDocker::new(
         config,
         repository.clone(),
         telemetry.inventory_changed.clone(),
     ));
-    let uptime = Uptime::start(config);
     let uptime_push_url = uptime.listen(config).await;
     let services = Services {
         remote,
@@ -61,6 +77,7 @@ pub async fn run(
     let mut capabilities = vec![
         Capability::HostMetrics,
         Capability::HostProcesses,
+        Capability::ActivityHistory,
         Capability::HostProcessNameSort,
         Capability::HostFilesystems,
         Capability::DockerMetrics,
@@ -69,6 +86,9 @@ pub async fn run(
         Capability::ContainerRecreate,
         Capability::ContainerRemove,
         Capability::MetricHistory,
+        Capability::MetricHistorySeries,
+        Capability::ParallelMetricHistory,
+        Capability::ParallelDockerMetricHistory,
         Capability::DockerPrune,
         Capability::DockerPruneJournal,
         Capability::ImageUpdateCheck,
@@ -78,7 +98,7 @@ pub async fn run(
         capabilities.push(Capability::HostNetwork);
     }
     let hello = AgentHello {
-        agent_id: enrollment,
+        agent_id: enrollment.into(),
         boot_id: telemetry.boot.clone(),
         agent_version: env!("CARGO_PKG_VERSION").into(),
         poll_interval_ms: 1_000,
@@ -235,7 +255,7 @@ async fn connect(
         }
     })?;
     let mut client = AgentGatewayClient::new(channel).max_encoding_message_size(512 * 1024);
-    let (sender, receiver) = mpsc::channel(64);
+    let (sender, history_sender, frames) = outbound_frames();
     let open_failed = |status| SessionFailure {
         stage: "OpenSession",
         status,
@@ -243,7 +263,7 @@ async fn connect(
         challenged: false,
     };
     queue(&sender, Payload::Hello(hello.clone())).map_err(open_failed)?;
-    let mut request = Request::new(ReceiverStream::new(receiver));
+    let mut request = Request::new(frames);
     request
         .metadata_mut()
         .insert("authorization", authorization.clone());
@@ -258,6 +278,7 @@ async fn connect(
         response.into_inner(),
         telemetry,
         &sender,
+        &history_sender,
         repository,
         services,
     )
@@ -275,6 +296,7 @@ async fn drive(
     mut inbound: Streaming<wire::ServerFrame>,
     telemetry: &Telemetry,
     sender: &mpsc::Sender<AgentFrame>,
+    history_sender: &mpsc::Sender<AgentFrame>,
     repository: &Repository,
     services: &Services<'_>,
 ) -> Result<(), Status> {
@@ -285,6 +307,7 @@ async fn drive(
     } = services;
     let processes = Processes::new(host_proc);
     let mut process_reads = tokio::task::JoinSet::new();
+    let mut activity = tokio::task::JoinSet::new();
     let mut latest = telemetry.updated.subscribe();
     let mut heartbeat = time::interval(Duration::from_secs(1));
     heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -294,6 +317,7 @@ async fn drive(
     let mut acked = 0;
     let mut inventory = 0;
     let mut history = tokio::task::JoinSet::new();
+    let mut parallel_history = false;
     let mut operation_watches = tokio::task::JoinSet::new();
     let mut image_checks = tokio::task::JoinSet::new();
     let mut uptime_sent = 0;
@@ -379,13 +403,37 @@ async fn drive(
                             }))?;
                         }
                     }
+                    Some(server_frame::Payload::ReadActivityHistory(request)) => {
+                        while activity.try_join_next().is_some() {}
+                        if activity.is_empty() {
+                            let repository = repository.clone();
+                            let sender = sender.clone();
+                            activity.spawn(async move {
+                                let response = repository.read_activity(request).await;
+                                let _ = time::timeout(Duration::from_secs(2), sender.send(AgentFrame {
+                                    payload: Some(Payload::ActivityHistory(response)),
+                                })).await;
+                            });
+                        } else {
+                            queue(sender, Payload::ActivityHistory(wire::ActivityHistory {
+                                request_id: request.request_id, result: None,
+                            }))?;
+                        }
+                    }
                     Some(server_frame::Payload::ReadMetricHistory(request)) => {
                         while history.try_join_next().is_some() {}
-                        if history.is_empty() {
+                        let limit = match (request.fields(), request.series()) {
+                            (_, wire::MetricHistorySeries::Unspecified) => 1,
+                            (wire::MetricHistoryFields::Host, _) => MAX_PARALLEL_HISTORY_READS,
+                            (wire::MetricHistoryFields::Docker, _) => MAX_PARALLEL_DOCKER_HISTORY_READS,
+                            _ => 1,
+                        };
+                        if history.is_empty() || (parallel_history && history.len() < limit) {
+                            parallel_history = limit > 1;
                             let tail = telemetry.history_tail(&request);
-                            history.spawn(send_history(repository.clone(), sender.clone(), request, tail));
+                            history.spawn(send_history(repository.clone(), history_sender.clone(), request, tail));
                         } else {
-                            log::debug!("Rejected metric history request while another was active");
+                            log::debug!("Rejected metric history request because its concurrency limit was reached");
                             queue(sender, Payload::MetricHistory(wire::MetricHistoryChunk {
                                 request_id: request.request_id, failed: true, done: true, sample: None,
                             }))?;
@@ -396,6 +444,7 @@ async fn drive(
             }
             _ = latest.changed() => {},
             _ = process_reads.join_next(), if !process_reads.is_empty() => {},
+            _ = activity.join_next(), if !activity.is_empty() => {},
             _ = history.join_next(), if !history.is_empty() => {},
             _ = operation_watches.join_next(), if !operation_watches.is_empty() => {},
             _ = image_checks.join_next(), if !image_checks.is_empty() => {},
@@ -418,6 +467,8 @@ async fn send_history(
     request: wire::ReadMetricHistory,
     mut samples: BTreeMap<i64, MetricBatch>,
 ) {
+    let fields = request.fields();
+    let series = request.series();
     let id = request.request_id;
     let step = i64::from(request.step_seconds) * 1_000;
     let bounds = request.end_millis.checked_sub(request.start_millis);
@@ -426,32 +477,46 @@ async fn send_history(
         && step >= 30_000
         && bounds.is_some_and(|span| span > 0 && span <= 30 * 86_400_000 && span <= step * 120);
     let complete = valid
-        && time::timeout(Duration::from_secs(4), async {
-            let rows = repository
-                .history(request.start_millis, request.end_millis, step)
-                .await
-                .ok()?;
-            for row in rows {
-                let sample = MetricBatch::decode(row.as_slice()).ok()?;
-                let slot = (observed_millis(&sample)? - request.start_millis) / step;
-                samples.entry(slot).or_insert(sample);
-            }
-            for sample in samples.into_values() {
-                let chunk = wire::MetricHistoryChunk {
-                    request_id: id.clone(),
-                    sample: Some(sample),
-                    done: false,
-                    failed: false,
-                };
-                if chunk.encoded_len() > 512 * 1024 - 16 {
-                    return None;
-                }
-                sender
-                    .send(AgentFrame {
-                        payload: Some(Payload::MetricHistory(chunk)),
-                    })
+        && time::timeout(HISTORY_SEND_TIMEOUT, async {
+            let mut start = request.start_millis;
+            while start < request.end_millis {
+                // Release SQLite before sending so network backpressure cannot block sampling.
+                let end = start + (request.end_millis - start).min(step * HISTORY_READ_BUCKETS);
+                let rows = repository
+                    .history(start, end, step)
                     .await
+                    .map_err(|error| {
+                        log::warn!("Metric history request {id} could not read SQLite: {error}");
+                    })
                     .ok()?;
+                let next_slot = (end - request.start_millis + step - 1) / step;
+                let later = samples.split_off(&next_slot);
+                let mut page = std::mem::replace(&mut samples, later);
+                for row in rows {
+                    let sample = MetricBatch::decode(row.as_slice()).ok()?;
+                    let slot = (observed_millis(&sample)? - request.start_millis) / step;
+                    page.entry(slot).or_insert(sample);
+                }
+                for mut sample in page.into_values() {
+                    series.retain(&mut sample, request.gpu_id.as_deref());
+                    compact_history_sample(&mut sample, fields);
+                    let chunk = wire::MetricHistoryChunk {
+                        request_id: id.clone(),
+                        sample: Some(sample),
+                        done: false,
+                        failed: false,
+                    };
+                    if chunk.encoded_len() > 512 * 1024 - 16 {
+                        return None;
+                    }
+                    sender
+                        .send(AgentFrame {
+                            payload: Some(Payload::MetricHistory(chunk)),
+                        })
+                        .await
+                        .ok()?;
+                }
+                start = end;
             }
             Some(())
         })
@@ -480,6 +545,52 @@ async fn send_history(
     .await;
 }
 
+// Stored samples also serve live telemetry. History only needs fields used by chart frames.
+fn compact_history_sample(sample: &mut MetricBatch, fields: wire::MetricHistoryFields) {
+    sample.boot_id.clear();
+    sample.sequence = 0;
+    match fields {
+        wire::MetricHistoryFields::Host => sample.containers.clear(),
+        wire::MetricHistoryFields::Docker => sample.host = None,
+        wire::MetricHistoryFields::Full => {}
+    }
+    if let Some(host) = sample.host.as_mut() {
+        host.addresses.clear();
+        host.uptime_seconds = None;
+        if host.filesystems.len() > 1 {
+            let mut found_root = false;
+            host.filesystems.retain(|disk| {
+                let first_root = disk.path == "/" && !found_root;
+                found_root |= first_root;
+                first_root
+            });
+        }
+        if let Some(network) = host.network.as_mut() {
+            for link in &mut network.interfaces {
+                link.received_bytes = 0;
+                link.transmitted_bytes = 0;
+                link.link_bits_per_second = None;
+            }
+        }
+    }
+    sample.containers.truncate(500);
+    for container in &mut sample.containers {
+        container.observed_at = None;
+        container.block_io = None;
+        if let Some(memory) = container.memory.as_mut() {
+            memory.capacity_bytes = 0;
+        }
+        if let Some(network) = container.network.as_mut() {
+            for link in &mut network.interfaces {
+                link.name.clear();
+                link.received_bytes = 0;
+                link.transmitted_bytes = 0;
+                link.link_bits_per_second = None;
+            }
+        }
+    }
+}
+
 fn queue(sender: &mpsc::Sender<AgentFrame>, payload: Payload) -> Result<(), Status> {
     sender
         .try_send(AgentFrame {
@@ -490,7 +601,269 @@ fn queue(sender: &mpsc::Sender<AgentFrame>, payload: Payload) -> Result<(), Stat
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
     use super::*;
+    use nodeye_monitoring::{
+        charts::{Fields, Selection, Series, Window},
+        gateway::Gateway,
+    };
+
+    #[test]
+    fn chart_history_sends_only_the_requested_metric_fields() {
+        let full = MetricBatch {
+            host: Some(wire::HostMetrics {
+                temperatures: vec![wire::TemperatureSensor {
+                    id: "cpu".into(),
+                    name: "CPU".into(),
+                    celsius: 52.5,
+                }],
+                ..Default::default()
+            }),
+            containers: (0..500)
+                .map(|id| wire::ContainerMetrics {
+                    docker_id: format!("container-{id:064}"),
+                    host_cpu_percent: Some(5.0),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let full_size = full.encoded_len();
+        let mut host = full.clone();
+        compact_history_sample(&mut host, wire::MetricHistoryFields::Host);
+        assert_eq!(host.host, full.host);
+        assert!(host.containers.is_empty());
+        assert!(host.encoded_len() < full_size / 100);
+
+        let mut docker = full;
+        compact_history_sample(&mut docker, wire::MetricHistoryFields::Docker);
+        assert!(docker.host.is_none());
+        assert_eq!(docker.containers.len(), 500);
+        assert_eq!(docker.containers[0].host_cpu_percent, Some(5.0));
+    }
+
+    #[tokio::test]
+    async fn chart_history_completes_cpu_before_opening_memory() -> Result<(), Box<dyn Error>> {
+        let repository = Repository::open(Path::new(":memory:"), 30).await?;
+        let start = Timestamp::from(SystemTime::now()).seconds - 3_600;
+        let sample_count = 120;
+        let stored = (0..sample_count)
+            .map(|slot| MetricBatch {
+                observed_at: Some(Timestamp {
+                    seconds: start + slot * 30,
+                    nanos: 0,
+                }),
+                host: Some(wire::HostMetrics {
+                    cpu_percent: Some(25.0),
+                    memory: Some(wire::MemoryMetrics {
+                        used_bytes: 64,
+                        capacity_bytes: 128,
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .collect();
+        repository.store(&stored).await?;
+
+        let gateway = Gateway::default();
+        let agent = Uuid::new_v4();
+        let (commands, mut incoming) = mpsc::channel(1);
+        let (cancel, _cancelled) = tokio::sync::watch::channel(false);
+        gateway.register(
+            agent,
+            &AgentHello {
+                capabilities: vec![
+                    Capability::MetricHistory.into(),
+                    Capability::MetricHistorySeries.into(),
+                ],
+                ..Default::default()
+            },
+            commands,
+            cancel,
+            Arc::default(),
+        )?;
+        let window = Window {
+            start: start * 1_000,
+            end: (start + sample_count * 30) * 1_000,
+            step: 30,
+        };
+        let history = |series| {
+            gateway.history(
+                agent,
+                &window,
+                None,
+                Fields::Host,
+                None,
+                Some(Selection {
+                    series,
+                    gpu_id: None,
+                }),
+            )
+        };
+
+        for series in [Series::Cpu, Series::Memory] {
+            let agent_peer = async {
+                let request = incoming.recv().await.unwrap().unwrap();
+                let Some(server_frame::Payload::ReadMetricHistory(request)) = request.payload
+                else {
+                    panic!("expected a history command");
+                };
+                assert_eq!(request.series(), series);
+                assert_eq!(
+                    (request.start_millis, request.end_millis),
+                    (window.start, window.end)
+                );
+                if series == Series::Cpu {
+                    let busy = history(Series::Memory).await.unwrap_err();
+                    assert_eq!(busy.1, "history_busy");
+                    assert!(incoming.try_recv().is_err());
+                }
+
+                let (sender, mut outgoing) = mpsc::channel(4);
+                let relay = async {
+                    while let Some(AgentFrame {
+                        payload: Some(Payload::MetricHistory(chunk)),
+                    }) = outgoing.recv().await
+                    {
+                        let (_, reply) = gateway.history_sender(agent, &chunk).unwrap();
+                        reply.send(chunk).await.unwrap();
+                    }
+                };
+                tokio::join!(
+                    send_history(repository.clone(), sender, request, BTreeMap::new()),
+                    relay
+                );
+            };
+            let (frames, ()) = time::timeout(Duration::from_secs(5), async {
+                tokio::join!(history(series), agent_peer)
+            })
+            .await?;
+            let frames = frames.unwrap();
+            assert_eq!(frames.len(), sample_count as usize);
+            assert!(frames.iter().all(|frame| match series {
+                Series::Cpu => frame["cpu"] == 25.0 && frame.get("memory").is_none(),
+                Series::Memory => frame["memory"]["used"] == 64 && frame.get("cpu").is_none(),
+                _ => unreachable!("host charts exercised by this test"),
+            }));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn history_backpressure_keeps_heartbeats_moving() -> Result<(), Box<dyn Error>> {
+        let (sender, history_sender, mut stream) = outbound_frames();
+        let repository = Repository::open(Path::new(":memory:"), 30).await?;
+        let start = Timestamp::from(SystemTime::now()).seconds - 3_600;
+        let stored = (0..120)
+            .map(|slot| MetricBatch {
+                boot_id: "live-only-id".into(),
+                sequence: slot as u64 + 1,
+                observed_at: Some(Timestamp {
+                    seconds: start + slot * 30,
+                    nanos: 0,
+                }),
+                host: Some(wire::HostMetrics {
+                    swap: Some(wire::MemoryMetrics {
+                        used_bytes: 128,
+                        capacity_bytes: 2048,
+                    }),
+                    temperatures: vec![wire::TemperatureSensor {
+                        id: "cpu".into(),
+                        name: "CPU".into(),
+                        celsius: 52.5,
+                    }],
+                    ..Default::default()
+                }),
+                containers: vec![wire::ContainerMetrics {
+                    docker_id: "docker-id".into(),
+                    cpu_percent: Some(275.0),
+                    memory: Some(wire::MemoryMetrics {
+                        used_bytes: 64,
+                        capacity_bytes: 1024,
+                    }),
+                    disk_io: Some(wire::DiskRates {
+                        read_bytes_per_second: 0.0,
+                        write_bytes_per_second: 1024.0,
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .collect::<VecDeque<_>>();
+        let mut tail = stored.back().unwrap().clone();
+        tail.host
+            .as_mut()
+            .unwrap()
+            .swap
+            .as_mut()
+            .unwrap()
+            .used_bytes = 256;
+        // Confirm the live tail still wins when the last bucket also exists on disk.
+        repository.store(&stored).await?;
+        let samples = BTreeMap::from([(119, tail)]);
+        let request = wire::ReadMetricHistory {
+            request_id: Uuid::new_v4().to_string(),
+            start_millis: start * 1_000,
+            end_millis: start * 1_000 + 120 * 30_000,
+            step_seconds: 30,
+            ..Default::default()
+        };
+        let transfer = tokio::spawn(send_history(
+            repository,
+            history_sender.clone(),
+            request,
+            samples,
+        ));
+        time::timeout(Duration::from_secs(2), async {
+            while history_sender.capacity() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert!(!transfer.is_finished());
+        queue(&sender, Payload::Heartbeat(Heartbeat::default()))?;
+
+        let mut count = 0;
+        let mut heartbeat = false;
+        loop {
+            let frame = time::timeout(Duration::from_secs(2), stream.next())
+                .await?
+                .unwrap();
+            match frame.payload.unwrap() {
+                Payload::Heartbeat(_) => {
+                    assert!(count <= 1);
+                    heartbeat = true;
+                }
+                Payload::MetricHistory(chunk) if chunk.done => {
+                    assert!(!chunk.failed);
+                    break;
+                }
+                Payload::MetricHistory(chunk) => {
+                    let sample = chunk.sample.unwrap();
+                    assert!(sample.boot_id.is_empty());
+                    assert_eq!(sample.observed_at.unwrap().seconds, start + count * 30);
+                    let host = sample.host.unwrap();
+                    let swap = host.swap.unwrap();
+                    assert_eq!(swap.used_bytes, if count == 119 { 256 } else { 128 });
+                    assert_eq!(swap.capacity_bytes, 2048);
+                    assert_eq!(host.temperatures[0].celsius, 52.5);
+                    let container = &sample.containers[0];
+                    assert_eq!(container.cpu_percent, Some(275.0));
+                    assert_eq!(container.memory.as_ref().unwrap().used_bytes, 64);
+                    assert_eq!(container.memory.as_ref().unwrap().capacity_bytes, 0);
+                    assert_eq!(container.disk_io.unwrap().write_bytes_per_second, 1024.0);
+                    count += 1;
+                }
+                _ => panic!("Unexpected outbound frame"),
+            }
+        }
+        transfer.await?;
+        assert!(heartbeat);
+        assert_eq!(count, 120);
+        Ok(())
+    }
 
     #[test]
     fn reports_the_http_status_and_hides_unrecognized_server_messages() {
