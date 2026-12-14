@@ -4,6 +4,12 @@
 !/.gitignore
 !/.dockerignore
 !/.github/
+!/.github/ISSUE_TEMPLATE/
+!/.github/ISSUE_TEMPLATE/1-bug-report.yml
+!/.github/ISSUE_TEMPLATE/2-feature-request.yml
+!/.github/ISSUE_TEMPLATE/3-documentation.yml
+!/.github/ISSUE_TEMPLATE/config.yml
+!/.github/pull_request_template.md
 !/.github/workflows/
 !/.github/workflows/container.yml
 !/Cargo.toml
@@ -16,6 +22,7 @@
 !/agent.example.toml
 !/README.md
 !/CONTRIBUTING.md
+!/CODE_OF_CONDUCT.md
 !/SECURITY.md
 !/LICENSE
 !/docker/

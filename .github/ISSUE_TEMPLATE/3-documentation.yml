@@ -1,0 +1,19 @@
+name: Documentation issue
+description: Report unclear, incorrect, outdated, or missing Nodeye Agent documentation.
+labels: [documentation]
+body:
+  - type: input
+    id: page-or-topic
+    attributes:
+      label: Page or topic
+      description: Link to the page and name the affected section. For missing documentation, name the topic that should be covered.
+    validations:
+      required: true
+
+  - type: textarea
+    id: documentation-problem
+    attributes:
+      label: What needs to change?
+      description: Describe the gap or error and suggest a correction if you have one. Include the installation method if it matters.
+    validations:
+      required: true
