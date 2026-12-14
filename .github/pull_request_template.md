@@ -1,11 +1,7 @@
-## Summary
+## What changed?
 
-<!-- Describe the change, why it is needed, and any related issue. -->
+<!-- Describe the change and why it helps. Link an issue if one exists. -->
 
-## Validation
+## How did you check it?
 
-<!-- List the checks you ran and their results. For Linux or Docker changes, include the environment you tested. -->
-
-## Compatibility and configuration
-
-<!-- If relevant, describe enrollment, protocol, configuration, or upgrade changes and any impact on existing installations. -->
+<!-- Name the checks you ran and the platform you used. Mention any changes to enrollment, configuration, or behavior after reconnecting or upgrading. -->

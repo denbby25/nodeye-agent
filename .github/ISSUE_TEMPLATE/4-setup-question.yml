@@ -1,0 +1,23 @@
+name: Ask an Agent setup question
+description: Get help enrolling an agent or configuring a monitored host.
+labels: [question]
+body:
+  - type: markdown
+    attributes:
+      value: Check the [troubleshooting guide](https://github.com/denbby25/nodeye-agent/blob/main/docs/installation.md#troubleshooting) and [existing issues](https://github.com/denbby25/nodeye-agent/issues?q=is%3Aissue) for your question first.
+
+  - type: textarea
+    id: question
+    attributes:
+      label: Where are you stuck?
+      description: Describe your goal, the step you reached, and what you tried.
+    validations:
+      required: true
+
+  - type: textarea
+    id: setup
+    attributes:
+      label: What are you running?
+      description: Include the Agent version, OS, Docker or native install, and whether the peer is Cloud or self-hosted. Remove enrollment tokens, push URLs, and credentials before posting.
+    validations:
+      required: true

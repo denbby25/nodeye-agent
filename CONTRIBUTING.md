@@ -1,6 +1,10 @@
 # Contributing to Nodeye Agent
 
-Use the Rust toolchain pinned in `rust-toolchain.toml`. Cargo builds the protobuf bindings with a vendored compiler. Linux is the runtime target. Run these checks from the root of the agent checkout.
+Small fixes and documentation improvements can go straight to a pull request. For a larger change, open a [feature request](https://github.com/denbby25/nodeye-agent/issues/new?template=2-feature-request.yml) first so we can agree on the behavior.
+
+## Run it locally
+
+Use the [pinned Rust toolchain](rust-toolchain.toml). The [installation guide](docs/installation.md) covers local builds with Compose, on native Linux, and on Apple Silicon for GPU monitoring. Run the Cargo checks from the repository root.
 
 ```sh
 cargo fmt --all --check
@@ -8,21 +12,15 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-Keep startup wiring in `src/main.rs`, outbound gRPC in `src/session/` and `src/session.rs`, and SQLite transactions in `src/repository.rs`. Use typed errors or existing result types at process and protocol boundaries. Add rustdoc for shared contracts and comments for ordering, cancellation, and recovery behavior. Put focused regression tests next to the affected code.
+## Open a pull request
 
-Keep polling independent of the server connection. Bound concurrent work, retries, and queues. Journal Docker mutations before execution and preserve protobuf field numbers for compatibility. Verify changes to Linux sampling or Docker integration on a Linux host or local VM with disposable state.
+- Describe the change and how you checked it. Link a related issue if there is one.
+- Check Linux sampling and Docker behavior on a Linux host or local VM with disposable state. Report the platform you used.
+- Keep sampling independent of the connection and preserve the Docker operation journal. For protocol edits, change the shared monitoring crate and use the [local checkout setup](https://github.com/denbby25/nodeye-server/blob/main/docs/development.md#shared-monitoring-library) to test it with the connected service.
+- When adding a source or build file, update the Git and Docker allowlists as needed.
 
-The Git and Docker ignore files list public sources and build inputs explicitly. Update them when adding a source directory or a new distributable file. Keep real enrollment keys, runtime databases, and local configuration out of examples, logs, and commits.
+Follow the [code of conduct](CODE_OF_CONDUCT.md) and use the [security policy](SECURITY.md) for private vulnerability reports.
 
-## Publishing an image
+## Maintainer releases
 
-Update the package version in `Cargo.toml` and refresh `Cargo.lock` if the version changed. Once that commit is on `main`, push a Git tag matching the package version in `vMAJOR.MINOR.PATCH` format. For example, for version `1.0.1` run:
-
-```sh
-git tag -a v1.0.1 -m 'Nodeye Agent 1.0.1'
-git push origin refs/tags/v1.0.1
-```
-
-GitHub Actions uses its built-in `GITHUB_TOKEN` to publish `ghcr.io/denbby25/nodeye-agent` for Linux AMD64 and ARM64. Each successful release publishes its numbered tag, such as `1.0.1`, and updates `latest` to the same image. After the first publish, set the package visibility to **Public** in [GitHub package settings](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility) to enable anonymous pulls.
-
-Agent wire bindings and uptime settings come from the shared `nodeye-monitoring` crate. The canonical contract lives at `proto/nodeye/agent/v1/agent.proto` in that checkout. To develop both crates together, set `paths = ["nodeye-monitoring"]` in their common parent’s `.cargo/config.toml`.
+Update the version in `Cargo.toml` and refresh `Cargo.lock`. Once the commit is on `main`, push a matching `vMAJOR.MINOR.PATCH` tag. The [container workflow](.github/workflows/container.yml) publishes AMD64 and ARM64 images to GHCR. The versioned tag publishes the numbered image and pushes to `main` publish `latest`.

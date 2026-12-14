@@ -1,25 +1,29 @@
 name: Feature request
-description: Suggest an improvement to the Nodeye Agent.
+description: Suggest an improvement to Nodeye Agent.
 labels: [enhancement]
 body:
-  - type: textarea
-    id: problem
+  - type: markdown
     attributes:
-      label: What problem are you trying to solve?
-      description: Describe the workflow and the host or container environment where you need the change.
+      value: Check [open and closed requests](https://github.com/denbby25/nodeye-agent/issues?q=is%3Aissue+label%3Aenhancement) for a similar idea. Link anything related in your proposal.
+
+  - type: textarea
+    id: use-case
+    attributes:
+      label: What are you trying to do?
+      description: Describe your workflow and what gets in the way today.
     validations:
       required: true
 
   - type: textarea
-    id: desired-outcome
+    id: outcome
     attributes:
-      label: Desired outcome
-      description: Describe what you would like the agent to do and how you would use it.
+      label: What should change?
+      description: Describe the result you want and, if relevant, which OS, runtime, or monitor type the change would affect.
     validations:
       required: true
 
   - type: textarea
     id: alternatives
     attributes:
-      label: Alternatives or workarounds
-      description: Share any approaches you have tried or considered.
+      label: Workarounds or related ideas
+      description: Share anything you tried or considered, or link a related issue.

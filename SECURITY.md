@@ -1,11 +1,21 @@
-# Security
+# Security policy
 
-## Report a vulnerability
+## Report a vulnerability privately
 
-Use **Security → Report a vulnerability** on the GitHub repository if private reporting is enabled. If that option is unavailable, ask a maintainer for a private contact channel before sharing details. Include the agent version or commit, installation method, and affected feature. Remove enrollment tokens, push URLs, credentials, and private host or container data from reports.
+Go to [GitHub Security Advisories](https://github.com/denbby25/nodeye-agent/security/advisories) and select **Report a vulnerability** if available. Otherwise, email [support@nodeye.app](mailto:support@nodeye.app) to arrange a private channel. Keep vulnerability details and fixes out of public issues and pull requests while maintainers investigate.
 
-## Agent access
+## What to include
 
-An enrollment authorizes one Nodeye server to request telemetry and Docker operations on a host. Access to the Docker socket grants control of the local Engine. Use HTTPS, verify the server certificate, and restrict access to the enrollment token, Docker socket, and agent data volume.
+- Agent version or commit, OS and architecture, install method, and the connected Server version or Cloud if relevant.
+- The affected Agent function, the access or role needed, and what host data or operation could be exposed.
+- The conditions and steps that let maintainers confirm the issue in a local setup. For a dependency warning, explain how the affected code is used by Nodeye.
 
-If an enrollment key is exposed, revoke its enrollment in the Nodeye console, create a new enrollment, and restart the agent with the replacement key. Private CAs and file-mounted enrollment keys are covered in the [installation guide](docs/installation.md).
+Remove enrollment tokens, push URLs, registry credentials, and identifying host or container data from attachments and logs.
+
+## Affected versions and scope
+
+Start with the newest Agent build you can test. Tell us the exact version, image digest, or commit where you observed the issue. Choose this repository for issues in the Agent’s outbound session, host or Docker access, uptime checks, or local history.
+
+## Operating guidance
+
+An enrollment gives the connected Nodeye service access to Agent telemetry and supported Docker operations. Access to the Docker socket permits host-level Docker actions. Use HTTPS with certificate verification. If an enrollment token is exposed, revoke it in the Nodeye console and restart the Agent with a new enrollment. See the [installation guide](docs/installation.md) for file-mounted tokens and private CAs.

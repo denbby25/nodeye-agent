@@ -1,5 +1,8 @@
-blank_issues_enabled: true
+blank_issues_enabled: false
 contact_links:
   - name: Report a security vulnerability
     url: https://github.com/denbby25/nodeye-agent/security/policy
-    about: Follow the security policy to report a vulnerability privately.
+    about: Find the private reporting channel for Nodeye Agent.
+  - name: Agent installation and troubleshooting
+    url: https://github.com/denbby25/nodeye-agent/blob/main/docs/installation.md#troubleshooting
+    about: Check enrollment, TLS, and host or Docker metrics setup.
