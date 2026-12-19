@@ -10,6 +10,7 @@
 !src/recreate/worker.rs
 !src/repository/activity.rs
 !src/storage/directory.rs
+!src/vulnerabilities/batched.rs
 !src/vulnerabilities/host_report.rs
 !src/vulnerabilities/host_report.tpl
 !src/vulnerabilities/trivy.rs
@@ -20,5 +21,7 @@
 !migrations/*.sql
 !docker/agent.toml
 !LICENSE
+!docs/licenses/trivy/LICENSE
+!docs/licenses/trivy/NOTICE
 **/.*/**
 **/secrets/**

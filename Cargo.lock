@@ -2274,7 +2274,7 @@ dependencies = [
 
 [[package]]
 name = "nodeye-agent"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "axum",
  "bollard",
@@ -2328,7 +2328,7 @@ dependencies = [
 [[package]]
 name = "nodeye-monitoring"
 version = "0.1.1"
-source = "git+https://github.com/denbby25/nodeye-monitoring.git?branch=main#7c315eb909f5fe0b7c7e299b19ce11c275f7cc85"
+source = "git+https://github.com/denbby25/nodeye-monitoring.git?branch=main#ecc82b67af0fee5bc0495014d465c83bdbbfee4b"
 dependencies = [
  "chrono",
  "chrono-tz",

@@ -409,7 +409,7 @@ async fn drive(
                                 active_scan = Some(id);
                                 let scanner = scanner.clone();
                                 let sender = history_sender.clone();
-                                scans.spawn(async move { scanner.send(id, sender).await });
+                                scans.spawn(async move { scanner.send(id, sender, request.batched_report).await });
                             } else {
                                 log::warn!("Vulnerability scan {id} ignored; Trivy is unavailable");
                             }

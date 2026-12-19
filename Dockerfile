@@ -14,6 +14,7 @@ COPY --from=trivy /usr/local/bin/trivy /usr/local/bin/trivy
 RUN trivy --version
 COPY --from=build /build/target/release/nodeye-agent /usr/local/bin/nodeye-agent
 COPY LICENSE /usr/share/doc/nodeye-agent/
+COPY docs/licenses/trivy/LICENSE docs/licenses/trivy/NOTICE /usr/share/doc/nodeye-agent/trivy/
 COPY docker/agent.toml /etc/nodeye/agent.toml
 ENV NODEYE_AGENT_CONFIG=/etc/nodeye/agent.toml
 LABEL io.nodeye.agent=true

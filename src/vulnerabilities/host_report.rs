@@ -14,7 +14,7 @@ const MAX_RECORD_BYTES: u64 = 64 * 1024;
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-enum Record {
+pub(super) enum Record {
     Package {
         ecosystem: String,
         name: String,
@@ -26,6 +26,29 @@ enum Record {
     },
 }
 
+pub(super) async fn next_record(
+    stdout: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    line: &mut Vec<u8>,
+    limit: u64,
+    trace: Trace<'_>,
+) -> Result<Option<(Record, u64)>, &'static str> {
+    line.clear();
+    let limit = limit.min(MAX_RECORD_BYTES);
+    let count = stdout
+        .take(limit + 1)
+        .read_until(b'\n', line)
+        .await
+        .map_err(|_| "Could not read the Trivy report.")? as u64;
+    if count == 0 {
+        return Ok(None);
+    }
+    if count > limit {
+        return Err(REPORT_TOO_LARGE);
+    }
+    let record = serde_json::from_slice(line).map_err(|error| invalid_report(trace, error))?;
+    Ok(Some((record, count)))
+}
+
 /// Read the package and finding records Trivy writes one line at a time.
 pub(super) async fn read(
     stdout: impl AsyncRead + Unpin,
@@ -35,21 +58,8 @@ pub(super) async fn read(
     let mut targets = HashMap::new();
     let mut line = Vec::new();
     let mut remaining = MAX_REPORT_OUTPUT;
-    loop {
-        let limit = remaining.min(MAX_RECORD_BYTES);
-        let count = (&mut stdout)
-            .take(limit + 1)
-            .read_until(b'\n', &mut line)
-            .await
-            .map_err(|_| "Could not read the Trivy report.")? as u64;
-        if count == 0 {
-            break;
-        }
-        if count > limit {
-            return Err(REPORT_TOO_LARGE);
-        }
+    while let Some((record, count)) = next_record(&mut stdout, &mut line, remaining, trace).await? {
         remaining -= count;
-        let record = serde_json::from_slice(&line).map_err(|error| invalid_report(trace, error))?;
         match record {
             Record::Package {
                 ecosystem,
@@ -72,7 +82,6 @@ pub(super) async fn read(
                 }
             }
         }
-        line.clear();
         tokio::task::consume_budget().await;
     }
 

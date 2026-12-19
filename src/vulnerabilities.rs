@@ -11,7 +11,7 @@ use nodeye_agent::protocol::{
     vulnerability_progress::Phase,
 };
 use nodeye_monitoring::vulnerabilities::{
-    CHUNK_BYTES, Finding, MAX_REPORT, Report, SCAN_TIMEOUT, Section, Severity, Target,
+    CHUNK_BYTES, Finding, LEGACY_MAX_REPORT, Report, SCAN_TIMEOUT, Section, Severity, Target,
 };
 use serde::Deserialize;
 use tokio::{
@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use crate::config::Config;
 
+mod batched;
 mod host_report;
 mod trivy;
 use trivy::Trace;
@@ -117,13 +118,23 @@ impl Scanner {
         })
     }
 
-    pub(crate) async fn send(&self, request: Uuid, sender: mpsc::Sender<AgentFrame>) {
+    pub(crate) async fn send(
+        &self,
+        request: Uuid,
+        sender: mpsc::Sender<AgentFrame>,
+        batched: bool,
+    ) {
         let mut run = ScanRun {
             id: request,
             started: Instant::now(),
             finished: false,
         };
         log::info!("Starting Trivy scan {request}");
+        if batched {
+            self.send_batches(request, &sender).await;
+            run.finished = true;
+            return;
+        }
         let report = self.scan(request, &sender).await;
         send_progress(&sender, request, Phase::Report, 0, 0);
         let host_packages = report.host.targets.len();
@@ -152,12 +163,12 @@ impl Scanner {
             run.started.elapsed().as_secs_f64(),
         );
         let payload = match serde_json::to_vec(&report) {
-            Ok(bytes) if bytes.len() <= MAX_REPORT => bytes,
+            Ok(bytes) if bytes.len() <= LEGACY_MAX_REPORT => bytes,
             _ => {
                 log::warn!(
                     "Trivy scan {request}: report exceeded the supported size; sending an error"
                 );
-                serde_json::to_vec(&failed("Scan report exceeded the supported size."))
+                serde_json::to_vec(&failed("Update the Nodeye server to receive this scan."))
                     .expect("static error report is serializable")
             }
         };
@@ -173,7 +184,7 @@ impl Scanner {
                     request_id: request_id.clone(),
                     data: data.to_vec(),
                     done: (index + 1) * CHUNK_BYTES >= payload.len(),
-                    progress: None,
+                    ..Default::default()
                 })),
             };
             if !timeout(Duration::from_secs(10), sender.send(frame))
@@ -281,7 +292,7 @@ impl Scanner {
         }
     }
 
-    async fn host(&self, request: Uuid, deadline: Instant) -> Section {
+    async fn host_args(&self) -> Vec<OsString> {
         let mut args: Vec<_> = [
             "rootfs",
             "--format",
@@ -320,6 +331,11 @@ impl Scanner {
         }
         args.extend(scan_flags());
         args.push(self.root.as_os_str().into());
+        args
+    }
+
+    async fn host(&self, request: Uuid, deadline: Instant) -> Section {
+        let args = self.host_args().await;
         match self
             .run(
                 Some(request),
@@ -348,12 +364,10 @@ impl Scanner {
         }
     }
 
-    async fn docker(
+    async fn docker_images(
         &self,
         request: Uuid,
-        deadline: Instant,
-        sender: &mpsc::Sender<AgentFrame>,
-    ) -> Section {
+    ) -> Result<BTreeMap<String, Vec<Target>>, &'static str> {
         if tokio::fs::metadata(&self.socket)
             .await
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
@@ -361,7 +375,7 @@ impl Scanner {
             log::info!(
                 "Trivy scan {request}: Docker socket not present; skipping Docker image scan"
             );
-            return Section::default();
+            return Ok(BTreeMap::new());
         }
         log::info!("Trivy scan {request}: reading Docker container inventory");
         let containers = match timeout(Duration::from_secs(20), async {
@@ -384,11 +398,11 @@ impl Scanner {
                     "Trivy scan {request}: Docker inventory request failed: {}",
                     trivy::redact(&error.to_string())
                 );
-                return section_error("Could not read Docker containers.");
+                return Err("Could not read Docker containers.");
             }
             Err(_) => {
                 log::warn!("Trivy scan {request}: Docker inventory request timed out");
-                return section_error("Could not read Docker containers.");
+                return Err("Could not read Docker containers.");
             }
         };
         let mut images = BTreeMap::<_, Vec<Target>>::new();
@@ -416,15 +430,26 @@ impl Scanner {
             "Trivy scan {request}: scanning {} local images used by {container_count} containers",
             images.len()
         );
+        Ok(images)
+    }
+
+    async fn docker(
+        &self,
+        request: Uuid,
+        deadline: Instant,
+        sender: &mpsc::Sender<AgentFrame>,
+    ) -> Section {
+        let images = match self.docker_images(request).await {
+            Ok(images) => images,
+            Err(error) => return section_error(error),
+        };
         let mut targets = Vec::new();
         let mut used_bytes = 0usize;
         let image_count = u32::try_from(images.len()).unwrap_or(u32::MAX);
         for (index, (image, mut containers)) in images.into_iter().enumerate() {
             let current = u32::try_from(index + 1).unwrap_or(u32::MAX);
             send_progress(sender, request, Phase::DockerImages, current, image_count);
-            let result = if image.strip_prefix("sha256:").is_some_and(|digest| {
-                digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-            }) {
+            let result = if valid_image(&image) {
                 let mut args: Vec<_> = ["image", "--image-src", "docker", "--format", "json"]
                     .into_iter()
                     .map(OsString::from)
@@ -470,17 +495,17 @@ impl Scanner {
                         findings.len(),
                         containers.len()
                     );
-                    let finding_bytes =
-                        serde_json::to_vec(&findings).map_or(MAX_REPORT, |encoded| encoded.len());
+                    let finding_bytes = serde_json::to_vec(&findings)
+                        .map_or(LEGACY_MAX_REPORT, |encoded| encoded.len());
                     let needed = finding_bytes.saturating_mul(containers.len());
-                    if used_bytes.saturating_add(needed) > MAX_REPORT / 2 {
+                    if used_bytes.saturating_add(needed) > LEGACY_MAX_REPORT / 2 {
                         log::warn!(
                             "Trivy scan {request}: Docker report size limit reached for image {image} ({} containers)",
                             containers.len()
                         );
                         for container in &mut containers {
                             container.error =
-                                Some("Scan report exceeded the supported size.".into());
+                                Some("Update the Nodeye server to receive these findings.".into());
                         }
                     } else {
                         used_bytes += needed;
@@ -580,6 +605,12 @@ fn scan_flags() -> impl Iterator<Item = OsString> {
     ]
     .into_iter()
     .map(OsString::from)
+}
+
+fn valid_image(image: &str) -> bool {
+    image.strip_prefix("sha256:").is_some_and(|digest| {
+        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
 }
 
 fn sort_targets(targets: &mut [Target]) {
