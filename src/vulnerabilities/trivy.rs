@@ -59,11 +59,9 @@ pub(super) async fn execute<'a, T>(
     let stderr = child.stderr.take().expect("Trivy stderr is piped");
 
     let outcome = timeout_at(deadline, async {
-        tokio::try_join!(
-            read(stdout, trace),
-            forward_logs(stderr, trace, "stderr"),
-            async { child.wait().await.map_err(|_| "Could not wait for Trivy.") }
-        )
+        tokio::try_join!(read(stdout, trace), forward_logs(stderr, trace), async {
+            child.wait().await.map_err(|_| "Could not wait for Trivy.")
+        })
     })
     .await;
 
@@ -99,7 +97,7 @@ pub(super) async fn execute<'a, T>(
 }
 
 pub(super) async fn log_stdout(stdout: ChildStdout, trace: Trace<'_>) -> Result<(), &'static str> {
-    forward_logs(stdout, trace, "stdout").await
+    forward_logs(stdout, trace).await
 }
 
 pub(super) async fn read_json<T: DeserializeOwned + Send + 'static>(
@@ -137,7 +135,6 @@ pub(super) fn invalid_report(trace: Trace<'_>, error: serde_json::Error) -> &'st
 async fn forward_logs(
     mut stream: impl AsyncRead + Unpin,
     trace: Trace<'_>,
-    channel: &'static str,
 ) -> Result<(), &'static str> {
     // Bound a single diagnostic line even if a subprocess emits no newlines.
     let mut buffer = [0; MAX_LOG_LINE];
@@ -154,7 +151,7 @@ async fn forward_logs(
         for &byte in &buffer[..count] {
             match byte {
                 b'\n' | b'\r' => {
-                    emit_line(&line, truncated, trace, channel);
+                    emit_line(&line, truncated, trace);
                     line.clear();
                     truncated = false;
                 }
@@ -163,11 +160,11 @@ async fn forward_logs(
             }
         }
     }
-    emit_line(&line, truncated, trace, channel);
+    emit_line(&line, truncated, trace);
     Ok(())
 }
 
-fn emit_line(bytes: &[u8], truncated: bool, trace: Trace<'_>, channel: &str) {
+fn emit_line(bytes: &[u8], truncated: bool, trace: Trace<'_>) {
     if bytes.is_empty() {
         return;
     }
@@ -175,7 +172,7 @@ fn emit_line(bytes: &[u8], truncated: bool, trace: Trace<'_>, channel: &str) {
     let (level, message) = diagnostic(&line);
     if !message.is_empty() {
         let suffix = if truncated { " [truncated]" } else { "" };
-        log::log!(level, "{trace} [{channel}] {message}{suffix}");
+        log::log!(level, "{trace}: {message}{suffix}");
     }
 }
 
@@ -311,7 +308,7 @@ mod tests {
         command = Command::new("sh");
         command.args([
             "-c",
-            "printf 'database log\\n'; printf 'failure\\n' >&2; exit 2",
+            "printf '[vulndb] database log\\n'; printf 'failure\\n' >&2; exit 2",
         ]);
         let result = execute(
             &mut command,
@@ -322,20 +319,15 @@ mod tests {
         .await;
         assert_eq!(result, Err("Trivy could not scan this target."));
         let entries = LOGS.0.lock().unwrap();
-        let prefix = trace.to_string();
-        for message in [
-            "[stderr] diagnostic",
-            "[stdout] database log",
-            "[stderr] failure",
-            "subprocess exited",
-        ] {
+        for message in ["diagnostic", "[vulndb] database log", "failure"] {
             assert!(
-                entries
-                    .iter()
-                    .any(|entry| entry.contains(&prefix) && entry.contains(message)),
+                entries.contains(&format!("{trace}: {message}")),
                 "missing log {message}"
             );
         }
+        assert!(entries.iter().any(|entry| {
+            entry.starts_with(&format!("{trace}: subprocess exited with exit status: 2"))
+        }));
         assert!(!entries.iter().any(|entry| entry.contains(r#""Results""#)));
     }
 }
