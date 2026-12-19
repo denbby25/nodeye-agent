@@ -35,6 +35,7 @@
 !/src/session/
 !/src/uptime/
 !/src/uptime/checks/
+!/src/vulnerabilities/
 !/src/*.rs
 !/src/gpu/apple.rs
 !/src/gpu/i915.rs
@@ -43,6 +44,7 @@
 !/src/repository/activity.rs
 !/src/storage/
 !/src/storage/directory.rs
+!/src/vulnerabilities/trivy.rs
 !/src/session/*.rs
 !/src/uptime/*.rs
 !/src/uptime/checks/*.rs
@@ -84,6 +86,7 @@ secrets/
 # Credentials, runtime data, generated output, and machine-local configurations.
 .env
 .env.*
+!/.env.example
 agent.toml
 !/docker/agent.toml
 *.key
