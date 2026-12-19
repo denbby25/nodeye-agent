@@ -45,6 +45,8 @@ docker compose logs --tail=50 -f agent
 
 Look for `SQLite ready and migrations checked` and then `Connected to server`. Open the enrolled host in the console and confirm that the timestamp and metrics advance. Press Ctrl-C to stop following logs. The detached service continues running.
 
+For optional [vulnerability monitoring](operation.md#vulnerability-monitoring), the Docker image includes Trivy. For a native installation, make the `trivy` executable available on the agent service’s `PATH`. Checks are off by default.
+
 ## Storage and upgrades
 
 The named volume `agent-data` holds metrics and Docker operation journals at `/var/lib/nodeye`. Keep the same Compose project name and volume across upgrades. If migrating from a previous Docker run, point the volume at the existing agent data volume and stop the old agent before starting this one. Run only one agent per enrollment and database.

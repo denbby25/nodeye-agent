@@ -44,6 +44,7 @@
 !/src/repository/activity.rs
 !/src/storage/
 !/src/storage/directory.rs
+!/src/vulnerabilities/batched.rs
 !/src/vulnerabilities/host_report.rs
 !/src/vulnerabilities/host_report.tpl
 !/src/vulnerabilities/trivy.rs
@@ -61,6 +62,10 @@
 !/docs/installation.md
 !/docs/configuration.md
 !/docs/operation.md
+!/docs/licenses/
+!/docs/licenses/trivy/
+!/docs/licenses/trivy/LICENSE
+!/docs/licenses/trivy/NOTICE
 !/docs/brand/
 !/docs/brand/logo-dark.png
 !/docs/brand/logo-light.png

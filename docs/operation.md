@@ -39,11 +39,19 @@ If a poll overruns its budget, the agent stores available readings and omits the
 
 The agent lists containers directly from Docker each second, including assigned IPv4 and IPv6 addresses by network. Docker events and Nodeye actions schedule fresh image, volume, and network reads and a disk usage scan. Network inventory includes Docker-reported subnets and gateways. Periodic reads recover from missed events. The agent keeps the current inventory in memory for its live connection.
 
+## Disk usage
+
+In the mobile app, open a server, select **Storage**, then choose a mounted filesystem. The Linux agent lists files and folders by allocated space, largest first. Each folder size includes its contents. The agent stays on the selected filesystem and does not follow symbolic links.
+
 ## Vulnerability monitoring
+
+In the mobile app, open a server's settings, turn on **Enable vulnerability checks**, and save. Open **Vulnerability** to see the latest results, filter by **Docker** or **Host**, or select **Scan now**. Select a result to compare the installed version with the fixed version when one is available.
 
 The Docker agent includes Trivy. Vulnerability checks are off until enabled for an individual enrolled server in the Nodeye mobile app. The connected server schedules an initial scan, a daily scan at midnight in the configured account or installation time zone, manual scans, and a retry after 30 minutes if a scan fails or is incomplete. When vulnerability monitoring is enabled, the agent checks the vulnerability and Java databases hourly and before each scan, using Trivy’s database freshness metadata. The hourly checks continue across temporary server disconnects. The databases are stored in the persistent `trivy-cache` directory next to its SQLite database.
 
-The Docker image defaults to the digest-pinned Trivy 0.77.0 release. Set `TRIVY_VERSION` in `.env` (see `.env.example`) or pass `--build-arg TRIVY_VERSION=0.77.0` to the Docker build to select a version. The GitHub container workflow accepts the same repository variable. Rebuild the agent image to apply the change.
+The Docker image defaults to the digest-pinned [Trivy 0.77.0 release](https://github.com/aquasecurity/trivy/releases/tag/v0.77.0). The image includes Trivy’s [Apache 2.0 license](licenses/trivy/LICENSE) and [Aqua Security notice](licenses/trivy/NOTICE) under `/usr/share/doc/nodeye-agent/trivy/`.
+
+Set `TRIVY_VERSION` in `.env` (see `.env.example`) or pass `--build-arg TRIVY_VERSION=0.77.0` to the Docker build to select a version. The GitHub container workflow accepts the same repository variable. When changing the pinned release, check its license and notice against the bundled copies. Rebuild the agent image to apply the change.
 
 The scanner reads the configured host root (the `/host` read-only mount in the Docker installation) for operating-system packages and supported application libraries. It skips pseudo-filesystems and Docker data directories. It scans local image IDs currently referenced by containers, including stopped containers, and reuses results for containers sharing an image. Native installations require Trivy on the agent user's PATH.
 
