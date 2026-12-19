@@ -1,18 +1,21 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     ffi::{OsStr, OsString},
     path::PathBuf,
     time::Duration,
 };
 
 use bollard::{API_DEFAULT_VERSION, Docker, query_parameters::ListContainersOptions};
-use nodeye_agent::protocol::{AgentFrame, VulnerabilityChunk, agent_frame::Payload};
+use nodeye_agent::protocol::{
+    AgentFrame, VulnerabilityChunk, VulnerabilityProgress, agent_frame::Payload,
+    vulnerability_progress::Phase,
+};
 use nodeye_monitoring::vulnerabilities::{
     CHUNK_BYTES, Finding, MAX_REPORT, Report, SCAN_TIMEOUT, Section, Severity, Target,
 };
 use serde::Deserialize;
 use tokio::{
-    process::Command,
+    process::{ChildStdout, Command},
     sync::{Mutex, mpsc, watch},
     time::{Instant, MissedTickBehavior, interval, timeout},
 };
@@ -21,6 +24,7 @@ use uuid::Uuid;
 
 use crate::config::Config;
 
+mod host_report;
 mod trivy;
 use trivy::Trace;
 
@@ -45,17 +49,7 @@ struct Output {
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct ResultSet {
-    #[serde(rename = "Type")]
-    ecosystem: String,
-    packages: Option<Vec<Package>>,
     vulnerabilities: Option<Vec<TrivyFinding>>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct Package {
-    name: String,
-    version: String,
 }
 
 #[derive(Deserialize)]
@@ -102,7 +96,7 @@ impl Scanner {
                 phase: "version check",
             },
             Instant::now() + Duration::from_secs(5),
-            false,
+            trivy::log_stdout,
         )
         .await
         .is_ok();
@@ -130,7 +124,8 @@ impl Scanner {
             finished: false,
         };
         log::info!("Starting Trivy scan {request}");
-        let report = self.scan(request).await;
+        let report = self.scan(request, &sender).await;
+        send_progress(&sender, request, Phase::Report, 0, 0);
         let host_packages = report.host.targets.len();
         let containers = report.docker.targets.len();
         let findings = report
@@ -178,6 +173,7 @@ impl Scanner {
                     request_id: request_id.clone(),
                     data: data.to_vec(),
                     done: (index + 1) * CHUNK_BYTES >= payload.len(),
+                    progress: None,
                 })),
             };
             if !timeout(Duration::from_secs(10), sender.send(frame))
@@ -239,7 +235,7 @@ impl Scanner {
                 "vulnerability database refresh",
                 deadline,
                 [OsStr::new("image"), OsStr::new("--download-db-only")],
-                true,
+                trivy::log_stdout,
             )
             .await
             .is_ok();
@@ -249,15 +245,16 @@ impl Scanner {
                 "Java database refresh",
                 deadline,
                 [OsStr::new("image"), OsStr::new("--download-java-db-only")],
-                true,
+                trivy::log_stdout,
             )
             .await
             .is_ok();
         (vulnerability, java)
     }
 
-    async fn scan(&self, request: Uuid) -> Report {
+    async fn scan(&self, request: Uuid, sender: &mpsc::Sender<AgentFrame>) -> Report {
         let deadline = Instant::now() + SCAN_TIMEOUT - TRANSPORT_RESERVE;
+        send_progress(sender, request, Phase::Databases, 0, 0);
         let mut last_check = self.last_db_check.lock().await;
         *last_check = Some(Instant::now());
         // Trivy checks its database freshness once for the whole scan batch.
@@ -265,8 +262,10 @@ impl Scanner {
         if !vulnerability {
             return failed("Trivy could not refresh its vulnerability database.");
         }
+        send_progress(sender, request, Phase::HostPackages, 0, 0);
         let mut host = self.host(request, deadline).await;
-        let mut docker = self.docker(request, deadline).await;
+        send_progress(sender, request, Phase::DockerImages, 0, 0);
+        let mut docker = self.docker(request, deadline, sender).await;
         if !java {
             log::warn!(
                 "Trivy scan {request}: Java database refresh failed; reports may be incomplete"
@@ -283,7 +282,16 @@ impl Scanner {
     }
 
     async fn host(&self, request: Uuid, deadline: Instant) -> Section {
-        let mut args: Vec<OsString> = vec!["rootfs".into(), "--list-all-pkgs".into()];
+        let mut args: Vec<_> = [
+            "rootfs",
+            "--format",
+            "template",
+            "--template",
+            host_report::TEMPLATE,
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
         for dir in [
             "proc",
             "sys",
@@ -318,12 +326,11 @@ impl Scanner {
                 "host package scan",
                 deadline,
                 args.iter().map(OsString::as_os_str),
-                false,
+                host_report::read,
             )
             .await
         {
-            Ok(results) => {
-                let targets = host_targets(results);
+            Ok(targets) => {
                 let findings = targets
                     .iter()
                     .map(|target| target.findings.len())
@@ -341,7 +348,12 @@ impl Scanner {
         }
     }
 
-    async fn docker(&self, request: Uuid, deadline: Instant) -> Section {
+    async fn docker(
+        &self,
+        request: Uuid,
+        deadline: Instant,
+        sender: &mpsc::Sender<AgentFrame>,
+    ) -> Section {
         if tokio::fs::metadata(&self.socket)
             .await
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
@@ -406,12 +418,17 @@ impl Scanner {
         );
         let mut targets = Vec::new();
         let mut used_bytes = 0usize;
-        for (image, mut containers) in images {
+        let image_count = u32::try_from(images.len()).unwrap_or(u32::MAX);
+        for (index, (image, mut containers)) in images.into_iter().enumerate() {
+            let current = u32::try_from(index + 1).unwrap_or(u32::MAX);
+            send_progress(sender, request, Phase::DockerImages, current, image_count);
             let result = if image.strip_prefix("sha256:").is_some_and(|digest| {
                 digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
             }) {
-                let mut args: Vec<OsString> =
-                    vec!["image".into(), "--image-src".into(), "docker".into()];
+                let mut args: Vec<_> = ["image", "--image-src", "docker", "--format", "json"]
+                    .into_iter()
+                    .map(OsString::from)
+                    .collect();
                 args.extend(scan_flags());
                 args.push("--list-all-pkgs=false".into());
                 // Use the ID that the container actually runs, even if the tag has moved.
@@ -422,7 +439,7 @@ impl Scanner {
                     &phase,
                     deadline,
                     args.iter().map(OsString::as_os_str),
-                    false,
+                    trivy::read_json::<Output>,
                 )
                 .await
             } else {
@@ -487,14 +504,14 @@ impl Scanner {
         }
     }
 
-    async fn run<'a>(
+    async fn run<'a, T>(
         &self,
         request: Option<Uuid>,
-        phase: &str,
+        phase: &'a str,
         deadline: Instant,
         args: impl IntoIterator<Item = &'a OsStr>,
-        database_only: bool,
-    ) -> Result<Output, &'static str> {
+        read: impl AsyncFnOnce(ChildStdout, Trace<'a>) -> Result<T, &'static str>,
+    ) -> Result<T, &'static str> {
         let deadline = deadline.min(Instant::now() + COMMAND_TIMEOUT);
         let trace = Trace { request, phase };
         let mut host = OsString::from("unix://");
@@ -522,39 +539,35 @@ impl Scanner {
             .env("TMPDIR", scratch.path())
             .env("TRIVY_DISABLE_TELEMETRY", "true")
             .env("TRIVY_SKIP_VERSION_CHECK", "true");
-        let bytes = trivy::execute(&mut command, trace, deadline, !database_only).await?;
-        if database_only {
-            return Ok(Output { results: None });
-        }
-        tokio::task::spawn_blocking(move || serde_json::from_slice(&bytes))
-            .await
-            .map_err(|_| {
-                log::warn!("{trace}: failed to join report parsing task");
-                "Could not read the Trivy report."
-            })?
-            .map_err(|error| {
-                log::warn!(
-                    "{trace}: invalid JSON report at line {}, column {} ({} error)",
-                    error.line(),
-                    error.column(),
-                    match error.classify() {
-                        serde_json::error::Category::Io => "I/O",
-                        serde_json::error::Category::Syntax => "syntax",
-                        serde_json::error::Category::Data => "data",
-                        serde_json::error::Category::Eof => "end of input",
-                    }
-                );
-                "Trivy returned an invalid report."
-            })
+        trivy::execute(&mut command, trace, deadline, read).await
     }
+}
+
+fn send_progress(
+    sender: &mpsc::Sender<AgentFrame>,
+    request: Uuid,
+    phase: Phase,
+    image: u32,
+    images: u32,
+) {
+    // A busy connection can skip progress frames without delaying the report.
+    let _ = sender.try_send(AgentFrame {
+        payload: Some(Payload::VulnerabilityChunk(VulnerabilityChunk {
+            request_id: request.to_string(),
+            progress: Some(VulnerabilityProgress {
+                phase: phase.into(),
+                image,
+                images,
+            }),
+            ..Default::default()
+        })),
+    });
 }
 
 fn scan_flags() -> impl Iterator<Item = OsString> {
     [
         "--scanners",
         "vuln",
-        "--format",
-        "json",
         "--skip-db-update",
         "--skip-java-db-update",
         "--offline-scan",
@@ -567,54 +580,6 @@ fn scan_flags() -> impl Iterator<Item = OsString> {
     ]
     .into_iter()
     .map(OsString::from)
-}
-
-fn host_targets(output: Output) -> Vec<Target> {
-    let mut targets = HashMap::new();
-    for result in output.results.unwrap_or_default() {
-        let ecosystem = clean(&result.ecosystem);
-        for package in result.packages.unwrap_or_default() {
-            host_package(&mut targets, &ecosystem, &package.name, &package.version);
-        }
-        for finding in result.vulnerabilities.unwrap_or_default() {
-            let finding = to_finding(finding);
-            if !finding.id.is_empty() {
-                host_package(
-                    &mut targets,
-                    &ecosystem,
-                    &finding.package,
-                    &finding.installed,
-                )
-                .findings
-                .push(finding);
-            }
-        }
-    }
-    let mut targets: Vec<_> = targets.into_values().collect();
-    for target in &mut targets {
-        target.findings.sort_unstable();
-        target.findings.dedup();
-    }
-    sort_targets(&mut targets);
-    targets
-}
-
-fn host_package<'a>(
-    targets: &'a mut HashMap<String, Target>,
-    ecosystem: &str,
-    name: &str,
-    version: &str,
-) -> &'a mut Target {
-    let name = clean(name);
-    let key = format!("{ecosystem}:{name}");
-    targets.entry(key.clone()).or_insert_with(|| Target {
-        key,
-        name,
-        version: clean(version),
-        container: None,
-        error: None,
-        findings: Vec::new(),
-    })
 }
 
 fn sort_targets(targets: &mut [Target]) {
@@ -664,31 +629,5 @@ fn failed(error: &str) -> Report {
     Report {
         error: Some(error.to_owned()),
         ..Default::default()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn host_inventory_keeps_clean_packages_and_merges_repeated_findings() {
-        let output = serde_json::from_value(serde_json::json!({
-            "Results": [
-                {"Type": "alpine", "Packages": [
-                    {"Name": "clean", "Version": "1"},
-                    {"Name": "affected", "Version": "1"}
-                ], "Vulnerabilities": [
-                    {"VulnerabilityID": "CVE-fixture", "PkgName": "affected", "InstalledVersion": "1", "Severity": "CRITICAL"},
-                    {"VulnerabilityID": "CVE-fixture", "PkgName": "affected", "InstalledVersion": "1", "Severity": "CRITICAL"}
-                ]},
-                {"Type": "npm", "Packages": [{"Name": "affected", "Version": "4"}]}
-            ]
-        })).unwrap();
-        let targets = host_targets(output);
-        assert_eq!(targets.len(), 3);
-        assert_eq!(targets[0].key, "alpine:affected");
-        assert_eq!(targets[0].findings.len(), 1);
-        assert!(targets[1..].iter().all(|target| target.findings.is_empty()));
     }
 }
