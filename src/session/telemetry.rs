@@ -15,7 +15,6 @@ use super::queue;
 
 pub(crate) struct Telemetry {
     pub boot: String,
-    pub scans: Arc<crate::storage::schedule::Schedule>,
     pub inventory_changed: Arc<AtomicBool>,
     data: Mutex<Samples>,
     pub(super) updated: watch::Sender<u64>,
@@ -33,7 +32,6 @@ impl Telemetry {
     pub fn new(log_zone: Option<watch::Sender<Tz>>) -> Self {
         Self {
             boot: Uuid::new_v4().to_string(),
-            scans: Arc::default(),
             inventory_changed: Arc::default(),
             data: Mutex::new(Samples::default()),
             updated: watch::channel(0).0,

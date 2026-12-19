@@ -6,8 +6,7 @@ use std::{
 
 use nodeye_agent::protocol::FilesystemMetrics;
 
-mod scan;
-pub(crate) mod schedule;
+pub(crate) mod directory;
 
 const MAX_FILESYSTEMS: usize = 32;
 
@@ -181,8 +180,6 @@ fn read_disk(path: &Path, label: &Path) -> Option<(u64, FilesystemMetrics)> {
         FilesystemMetrics {
             path: label.to_string_lossy().into_owned(),
             capacity_bytes,
-            scan_revision: 0,
-            failed_scan_revision: 0,
             used_bytes: stats
                 .f_blocks
                 .checked_sub(stats.f_bfree)?
