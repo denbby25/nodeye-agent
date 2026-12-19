@@ -6,16 +6,29 @@ use std::{
 
 use nodeye_agent::protocol::FilesystemMetrics;
 
+mod scan;
+pub(crate) mod schedule;
+
 const MAX_FILESYSTEMS: usize = 32;
 
 pub(crate) fn read_filesystems(
     host_root: Option<&Path>,
     paths: Option<&[PathBuf]>,
 ) -> Vec<FilesystemMetrics> {
+    mounts_with_paths(host_root, paths)
+        .into_iter()
+        .map(|(_, disk)| disk)
+        .collect()
+}
+
+fn mounts_with_paths(
+    host_root: Option<&Path>,
+    paths: Option<&[PathBuf]>,
+) -> Vec<(PathBuf, FilesystemMetrics)> {
     if let Some(paths) = paths {
         return paths
             .iter()
-            .filter_map(|path| read_disk(path, path).map(|(_, disk)| disk))
+            .filter_map(|path| read_disk(path, path).map(|(_, disk)| (path.clone(), disk)))
             .collect();
     }
 
@@ -42,6 +55,7 @@ pub(crate) fn read_filesystems(
                 return None;
             }
             read_disk(&mount.path, &Path::new("/").join(relative))
+                .map(|(id, disk)| (id, (mount.path.clone(), disk)))
         })
         .collect();
     if !host_disks.is_empty() {
@@ -55,7 +69,7 @@ pub(crate) fn read_filesystems(
                 filesystems.push(disk);
             }
         }
-        filesystems.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+        filesystems.sort_unstable_by(|left, right| left.1.path.cmp(&right.1.path));
         return filesystems;
     }
 
@@ -63,7 +77,7 @@ pub(crate) fn read_filesystems(
     let mut filesystem_ids = HashSet::new();
     if let Some((id, disk)) = read_disk(root, Path::new("/")) {
         filesystem_ids.insert(id);
-        filesystems.push(disk);
+        filesystems.push((root.to_owned(), disk));
     }
     let mut devices = HashSet::new();
     for mount in mounts {
@@ -82,10 +96,10 @@ pub(crate) fn read_filesystems(
         if let Some((id, disk)) = read_disk(&mount.path, &Path::new("/").join(relative))
             && filesystem_ids.insert(id)
         {
-            filesystems.push(disk);
+            filesystems.push((mount.path, disk));
         }
     }
-    filesystems.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    filesystems.sort_unstable_by(|left, right| left.1.path.cmp(&right.1.path));
     filesystems
 }
 
@@ -167,6 +181,8 @@ fn read_disk(path: &Path, label: &Path) -> Option<(u64, FilesystemMetrics)> {
         FilesystemMetrics {
             path: label.to_string_lossy().into_owned(),
             capacity_bytes,
+            scan_revision: 0,
+            failed_scan_revision: 0,
             used_bytes: stats
                 .f_blocks
                 .checked_sub(stats.f_bfree)?

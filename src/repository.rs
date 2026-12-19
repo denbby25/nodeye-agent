@@ -1,4 +1,5 @@
 mod activity;
+pub(crate) mod storage;
 pub(crate) use activity::{PROCESS_SAMPLE_INTERVAL_MILLIS, ProcessReading, ProcessUsage};
 
 use std::{collections::VecDeque, io, path::Path, time::Duration};

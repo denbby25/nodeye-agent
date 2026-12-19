@@ -190,6 +190,10 @@ impl Repository {
                         .collect(),
                 })))
             }
+            Some(Query::StorageScan(request)) => self
+                .storage_page(request)
+                .await
+                .map(|scan| scan.map(Reply::StorageScan)),
             Some(Query::DockerEvents(_)) => {
                 let rows = sqlx::query_as::<_, (i64, String, String, String, String)>(
                     "SELECT observed_at_nanos / 1000000, resource_type, action, resource_id, name
@@ -215,7 +219,8 @@ impl Repository {
                         .collect(),
                 })))
             }
-            None => Ok(None),
+            // The session schedules refreshes without opening a database read.
+            Some(Query::RefreshStorage(_)) | None => Ok(None),
         }
     }
 }

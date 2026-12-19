@@ -29,6 +29,7 @@ pub(crate) async fn run(
     telemetry: &Telemetry,
     shutdown: impl Future<Output = io::Result<()>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let scan_task = telemetry.scans.start(config, repository.clone()).await;
     let mut host = HostSampler::new(config);
     let mut temperatures = TemperatureSampler::new(config.host_sys.clone());
     let mut gpus = GpuSampler::new(config.host_sys.clone());
@@ -100,6 +101,7 @@ pub(crate) async fn run(
                     sequence,
                     observed_at: Some(observed_at),
                     host: host_metrics.map(|mut metrics| {
+                        telemetry.scans.observe(&mut metrics.filesystems);
                         metrics.temperatures = readings;
                         metrics.gpus = gpu_readings;
                         metrics
@@ -113,6 +115,7 @@ pub(crate) async fn run(
         }
     };
 
+    scan_task.abort();
     process_history.abort();
     let _ = process_history.await;
     if dropped > 0 {

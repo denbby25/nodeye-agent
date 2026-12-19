@@ -41,6 +41,10 @@
 !/src/gpu/nvidia.rs
 !/src/recreate/worker.rs
 !/src/repository/activity.rs
+!/src/repository/storage.rs
+!/src/storage/
+!/src/storage/scan.rs
+!/src/storage/schedule.rs
 !/src/session/*.rs
 !/src/uptime/*.rs
 !/src/uptime/checks/*.rs

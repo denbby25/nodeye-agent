@@ -78,6 +78,8 @@ pub async fn run(
         Capability::HostMetrics,
         Capability::HostProcesses,
         Capability::ActivityHistory,
+        Capability::StorageScan,
+        Capability::StorageRefresh,
         Capability::HostProcessNameSort,
         Capability::HostFilesystems,
         Capability::DockerMetrics,
@@ -404,6 +406,11 @@ async fn drive(
                         }
                     }
                     Some(server_frame::Payload::ReadActivityHistory(request)) => {
+                        if let Some(wire::read_activity_history::Query::RefreshStorage(refresh)) = &request.query {
+                            let ack = storage_refresh(&telemetry.scans, request.request_id, &refresh.mount);
+                            queue(sender, Payload::ActivityHistory(ack))?;
+                            continue;
+                        }
                         while activity.try_join_next().is_some() {}
                         if activity.is_empty() {
                             let repository = repository.clone();
@@ -591,6 +598,23 @@ fn compact_history_sample(sample: &mut MetricBatch, fields: wire::MetricHistoryF
     }
 }
 
+fn storage_refresh(
+    scans: &crate::storage::schedule::Schedule,
+    request_id: String,
+    mount: &str,
+) -> wire::ActivityHistory {
+    let revision = Uuid::parse_str(&request_id)
+        .ok()
+        .and_then(|_| scans.request(mount))
+        .unwrap_or_default();
+    wire::ActivityHistory {
+        request_id,
+        result: Some(wire::activity_history::Result::StorageRefresh(
+            wire::StorageRefresh { revision },
+        )),
+    }
+}
+
 fn queue(sender: &mpsc::Sender<AgentFrame>, payload: Payload) -> Result<(), Status> {
     sender
         .try_send(AgentFrame {
@@ -608,6 +632,78 @@ mod tests {
         charts::{Fields, Selection, Series, Window},
         gateway::Gateway,
     };
+
+    #[tokio::test]
+    async fn storage_refresh_requires_support_and_returns_the_reserved_revision() {
+        use nodeye_monitoring::{activity, commands::Command};
+        let agent = Uuid::new_v4();
+        let query = || {
+            let command = serde_json::json!({
+                "op":"activity_history", "agent":agent,
+                "query":{"kind":"refresh_storage","mount":"/data"}
+            });
+            let Command::ActivityHistory { query, .. } = serde_json::from_value(command).unwrap()
+            else {
+                panic!("expected storage refresh");
+            };
+            query
+        };
+        for supported in [false, true] {
+            let gateway = Gateway::default();
+            let (commands, mut received) = mpsc::channel(1);
+            let (cancel, _cancelled) = tokio::sync::watch::channel(false);
+            let mut capabilities = vec![
+                Capability::ActivityHistory.into(),
+                Capability::StorageScan.into(),
+            ];
+            if supported {
+                capabilities.push(Capability::StorageRefresh.into());
+            }
+            gateway
+                .register(
+                    agent,
+                    &AgentHello {
+                        capabilities,
+                        ..Default::default()
+                    },
+                    commands,
+                    cancel,
+                    Arc::default(),
+                )
+                .unwrap();
+            let read = activity::read(&gateway, agent, query());
+            if !supported {
+                assert_eq!(read.await.unwrap_err().1, "agent_upgrade_required");
+                assert!(received.try_recv().is_err());
+                continue;
+            }
+            let telemetry = Telemetry::new(None);
+            telemetry.scans.observe(&mut [wire::FilesystemMetrics {
+                path: "/data".into(),
+                ..Default::default()
+            }]);
+            let peer = async {
+                let frame = received.recv().await.unwrap().unwrap();
+                let Some(server_frame::Payload::ReadActivityHistory(request)) = frame.payload
+                else {
+                    panic!("expected activity request")
+                };
+                let Some(wire::read_activity_history::Query::RefreshStorage(refresh)) =
+                    request.query
+                else {
+                    panic!("expected storage refresh")
+                };
+                gateway.finish_activity(
+                    agent,
+                    storage_refresh(&telemetry.scans, request.request_id, &refresh.mount),
+                );
+            };
+            let (response, ()) = tokio::join!(read, peer);
+            let target = response.unwrap()["revision"].as_i64().unwrap();
+            assert!(target > 0);
+            assert_eq!(telemetry.scans.request("/data"), Some(target));
+        }
+    }
 
     #[test]
     fn chart_history_sends_only_the_requested_metric_fields() {
