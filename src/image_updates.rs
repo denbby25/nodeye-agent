@@ -1,8 +1,8 @@
-use bollard::{Docker, errors::Error};
+use bollard::{Docker, errors::Error, models::ImageInspect};
 
 pub struct ImageCheck {
     pub reference: String,
-    pub current: String,
+    pub current: Option<String>,
     pub registry: String,
     pub matches: bool,
 }
@@ -25,15 +25,26 @@ pub async fn check(client: &Docker, id: &str) -> Result<Option<ImageCheck>, Erro
         return Ok(None);
     };
     let image = client.inspect_image(&image_id).await?;
-    let mut digests = image.repo_digests.into_iter().flatten().filter_map(|item| {
-        let (name, digest) = item.split_once('@')?;
-        (canonical_repository(name) == canonical_repository(repository) && valid_digest(digest))
-            .then(|| digest.to_owned())
-    });
-    // Locally built or retagged images may have no comparable digest for this repository.
-    let Some(current) = digests.next() else {
-        return Ok(None);
-    };
+    let repository = canonical_repository(repository);
+    let mut digests = registry_digests(&image, &repository);
+    let current = digests.next();
+    if current.is_none() {
+        // A pull can move the tag and its repository digest away from a
+        // still-running container's image. Require a different tagged image
+        // with a digest from the configured registry before checking for an update.
+        let tagged = match client.inspect_image(&reference).await {
+            Ok(tagged) => tagged,
+            Err(Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if tagged.id.as_deref().is_none_or(|id| id == image_id)
+            || registry_digests(&tagged, &repository).next().is_none()
+        {
+            return Ok(None);
+        }
+    }
     let remote = client.inspect_registry_image(&reference, None).await?;
     let digest = remote.descriptor.digest.unwrap_or_default();
     if !valid_digest(&digest) {
@@ -53,13 +64,27 @@ pub async fn check(client: &Docker, id: &str) -> Result<Option<ImageCheck>, Erro
     {
         return Ok(None);
     }
-    let matches = current == digest || digests.any(|known| known == digest);
+    let matches = current == Some(digest.as_str()) || digests.any(|known| known == digest);
     Ok(Some(ImageCheck {
         reference,
-        current: if matches { digest.clone() } else { current },
+        current: if matches {
+            Some(digest.clone())
+        } else {
+            current.map(str::to_owned)
+        },
         registry: digest,
         matches,
     }))
+}
+
+fn registry_digests<'a>(
+    image: &'a ImageInspect,
+    repository: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    image.repo_digests.iter().flatten().filter_map(move |item| {
+        let (name, digest) = item.split_once('@')?;
+        (canonical_repository(name) == repository && valid_digest(digest)).then_some(digest)
+    })
 }
 
 fn repository(reference: &str) -> Option<&str> {
@@ -107,6 +132,50 @@ fn valid_digest(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reports_updates_after_a_pull_moves_the_repository_digest() {
+        use axum::{Json, Router, http::Uri};
+        use serde_json::json;
+
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("docker.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let reference = "registry.example/app:latest";
+        let old = format!("sha256:{}", "a".repeat(64));
+        let latest = format!("sha256:{}", "b".repeat(64));
+        let digest = format!("sha256:{}", "c".repeat(64));
+        let router = Router::new().fallback({
+            let digest = digest.clone();
+            let old = old.clone();
+            move |uri: Uri| {
+                let digest = digest.clone();
+                let old = old.clone();
+                let latest = latest.clone();
+                async move {
+                    let path = uri.path();
+                    Json(if path.contains("/containers/") {
+                        json!({"Id":"test-container","Image":old,"Config":{"Image":reference}})
+                    } else if path.contains("/distribution/") {
+                        json!({"Descriptor":{"digest":digest},"Platforms":[]})
+                    } else if path.contains(&"a".repeat(64)) {
+                        json!({"Id":old,"Os":"linux","Architecture":"arm64","RepoDigests":[]})
+                    } else {
+                        json!({"Id":latest,"RepoDigests":[format!("registry.example/app@{digest}")]})
+                    })
+                }
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let docker =
+            Docker::connect_with_socket(socket.to_str().unwrap(), 5, bollard::API_DEFAULT_VERSION)
+                .unwrap();
+        let result = check(&docker, "test-container").await.unwrap().unwrap();
+        assert!(!result.matches);
+        assert_eq!(result.current, None);
+        assert_eq!(result.registry, digest);
+        server.abort();
+    }
 
     #[test]
     fn repository_keeps_registry_ports_and_normalizes_docker_hub() {

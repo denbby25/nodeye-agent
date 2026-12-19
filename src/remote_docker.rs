@@ -92,7 +92,7 @@ impl RemoteDocker {
         {
             reply.image_reference = checked.reference;
             reply.update_available = Some(!checked.matches);
-            reply.current_digest = Some(checked.current);
+            reply.current_digest = checked.current;
             reply.registry_digest = Some(checked.registry);
             log::debug!(
                 "Docker image check {} completed (update available: {})",
