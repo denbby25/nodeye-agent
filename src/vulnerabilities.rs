@@ -482,7 +482,7 @@ impl Scanner {
                         .into_iter()
                         .flat_map(|result| result.vulnerabilities.unwrap_or_default())
                         .map(to_finding)
-                        .filter(|finding| !finding.id.is_empty())
+                        .filter(is_critical_finding)
                         .collect();
                     findings.sort_unstable();
                     findings.dedup();
@@ -593,6 +593,8 @@ fn scan_flags() -> impl Iterator<Item = OsString> {
     [
         "--scanners",
         "vuln",
+        "--severity",
+        "CRITICAL",
         "--skip-db-update",
         "--skip-java-db-update",
         "--offline-scan",
@@ -647,6 +649,10 @@ fn to_finding(finding: TrivyFinding) -> Finding {
         installed: clean(&finding.installed_version),
         fixed: clean(&finding.fixed_version),
     }
+}
+
+fn is_critical_finding(finding: &Finding) -> bool {
+    finding.severity == Severity::Critical && !finding.id.is_empty()
 }
 
 fn section_error(error: &str) -> Section {

@@ -1,4 +1,4 @@
-use std::{ffi::OsString, io::SeekFrom, time::Duration};
+use std::{collections::HashSet, ffi::OsString, io::SeekFrom, time::Duration};
 
 use nodeye_monitoring::vulnerabilities::{
     BatchFinding, BatchTarget, CHUNK_BYTES, ReportBatch, ReportSource, ReportStatus,
@@ -13,8 +13,8 @@ use tokio::{
 
 use super::{
     AgentFrame, Payload, Phase, SCAN_TIMEOUT, Scanner, TRANSPORT_RESERVE, Trace, Uuid,
-    VulnerabilityChunk, clean, host_report, scan_flags, send_progress, timeout, to_finding,
-    valid_image,
+    VulnerabilityChunk, clean, host_report, is_critical_finding, scan_flags, send_progress,
+    timeout, to_finding, valid_image,
 };
 
 const BATCH_ROWS: usize = 256;
@@ -222,7 +222,6 @@ impl Scanner {
             "template",
             "--template",
             host_report::TEMPLATE,
-            "--list-all-pkgs=false",
         ]
         .into_iter()
         .map(OsString::from)
@@ -265,6 +264,7 @@ impl Scanner {
         };
         let mut output = BufReader::new(&mut output);
         let mut line = Vec::new();
+        let mut reported_packages = HashSet::new();
         while let Some((record, _)) =
             host_report::next_record(&mut output, &mut line, u64::MAX, trace)
                 .await
@@ -273,40 +273,31 @@ impl Scanner {
                     StreamError::Trivy("Could not read a record in the Trivy report.")
                 })?
         {
-            match record {
-                host_report::Record::Package {
-                    ecosystem,
-                    name,
-                    version,
-                } if image.is_none() => {
-                    writer
-                        .target(host_target(&ecosystem, &clean(&name), clean(&version)))
-                        .await?;
-                }
-                host_report::Record::Finding { ecosystem, finding } => {
-                    let finding = to_finding(finding);
-                    if finding.id.is_empty() {
-                        continue;
-                    }
-                    let (source, group_key) = if let Some(image) = image {
-                        (ReportSource::Docker, image.to_owned())
-                    } else {
-                        let target =
-                            host_target(&ecosystem, &finding.package, finding.installed.clone());
-                        let group_key = target.group_key.clone();
-                        writer.target(target).await?;
-                        (ReportSource::Host, group_key)
-                    };
-                    writer
-                        .finding(BatchFinding {
-                            source,
-                            group_key,
-                            finding,
-                        })
-                        .await?;
-                }
-                host_report::Record::Package { .. } => {}
+            let finding = to_finding(record.finding);
+            if !is_critical_finding(&finding) {
+                continue;
             }
+            let (source, group_key) = if let Some(image) = image {
+                (ReportSource::Docker, image.to_owned())
+            } else {
+                let target = host_target(
+                    &record.ecosystem,
+                    &finding.package,
+                    finding.installed.clone(),
+                );
+                let group_key = target.group_key.clone();
+                if reported_packages.insert(group_key.clone()) {
+                    writer.target(target).await?;
+                }
+                (ReportSource::Host, group_key)
+            };
+            writer
+                .finding(BatchFinding {
+                    source,
+                    group_key,
+                    finding,
+                })
+                .await?;
         }
         Ok(())
     }
