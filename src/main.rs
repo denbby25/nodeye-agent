@@ -17,6 +17,7 @@ mod sensors;
 mod session;
 mod storage;
 mod uptime;
+mod vulnerabilities;
 use nodeye_monitoring::uptime_settings;
 
 use std::{env, error::Error, process::ExitCode, time::Duration};

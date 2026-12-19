@@ -44,6 +44,7 @@ struct Services<'a> {
     uptime: Arc<Uptime>,
     host_proc: &'a Path,
     storage: Arc<DirectoryReader>,
+    scanner: Option<Arc<crate::vulnerabilities::Scanner>>,
 }
 
 fn outbound_frames() -> (
@@ -78,7 +79,17 @@ pub async fn run(
         uptime,
         host_proc: &config.host_proc,
         storage: Arc::new(DirectoryReader::new(config)),
+        scanner: crate::vulnerabilities::Scanner::new(config)
+            .await
+            .map(Arc::new),
     };
+    // Keep the database worker alive across connection retries. Dropping this
+    // join set on agent shutdown also stops any in-flight Trivy subprocess.
+    let mut refresh_worker = tokio::task::JoinSet::new();
+    if let Some(scanner) = &services.scanner {
+        let scanner = scanner.clone();
+        refresh_worker.spawn(async move { scanner.maintain_databases().await });
+    }
     let mut capabilities = vec![
         Capability::HostMetrics,
         Capability::HostProcesses,
@@ -102,6 +113,9 @@ pub async fn run(
     ];
     if config.monitor_host_network {
         capabilities.push(Capability::HostNetwork);
+    }
+    if services.scanner.is_some() {
+        capabilities.push(Capability::VulnerabilityScan);
     }
     let hello = AgentHello {
         agent_id: enrollment.into(),
@@ -311,6 +325,7 @@ async fn drive(
         uptime,
         host_proc,
         storage,
+        scanner,
     } = services;
     let processes = Processes::new(host_proc);
     let mut process_reads = tokio::task::JoinSet::new();
@@ -326,6 +341,8 @@ async fn drive(
     let mut history = tokio::task::JoinSet::new();
     let mut parallel_history = false;
     let mut operation_watches = tokio::task::JoinSet::new();
+    let mut scans = tokio::task::JoinSet::new();
+    let mut active_scan = None;
     let mut image_checks = tokio::task::JoinSet::new();
     let mut uptime_sent = 0;
     let mut uptime_synced = false;
@@ -371,6 +388,47 @@ async fn drive(
                                 payload: Some(Payload::ImageCheck(result)),
                             })).await;
                         });
+                    }
+                    Some(server_frame::Payload::VulnerabilityMonitoring(settings)) => {
+                        if let Some(scanner) = scanner {
+                            scanner.set_monitoring(settings.enabled);
+                        }
+                    }
+                    Some(server_frame::Payload::ScanVulnerabilities(request)) => {
+                        if let Some(result) = scans.try_join_next() {
+                            if let Err(error) = result {
+                                log::warn!("Vulnerability scan task {active_scan:?} ended unexpectedly: {error}");
+                            }
+                            active_scan = None;
+                        }
+                        if let Ok(id) = Uuid::parse_str(&request.request_id) {
+                            log::info!("Received vulnerability scan request {id} from server");
+                            if let Some(active) = active_scan {
+                                log::warn!("Vulnerability scan {id} ignored; scan {active} is already running");
+                            } else if let Some(scanner) = scanner {
+                                active_scan = Some(id);
+                                let scanner = scanner.clone();
+                                let sender = history_sender.clone();
+                                scans.spawn(async move { scanner.send(id, sender).await });
+                            } else {
+                                log::warn!("Vulnerability scan {id} ignored; Trivy is unavailable");
+                            }
+                        } else {
+                            log::warn!("Ignored vulnerability scan request with an invalid ID");
+                        }
+                    }
+                    Some(server_frame::Payload::CancelVulnerabilityScan(request)) => {
+                        if let Ok(id) = Uuid::parse_str(&request.request_id) {
+                            if active_scan == Some(id) {
+                                log::info!("Received cancellation request for vulnerability scan {id} from server");
+                                scans.shutdown().await;
+                                active_scan = None;
+                            } else {
+                                log::debug!("Ignoring cancellation for inactive vulnerability scan {id}");
+                            }
+                        } else {
+                            log::warn!("Ignored vulnerability scan cancellation with an invalid ID");
+                        }
                     }
                     Some(server_frame::Payload::Execute(request)) => remote.execute(request, sender),
                     Some(server_frame::Payload::PruneDocker(request)) => remote.prune(request, sender).await,
@@ -464,6 +522,12 @@ async fn drive(
             _ = activity.join_next(), if !activity.is_empty() => {},
             _ = history.join_next(), if !history.is_empty() => {},
             _ = operation_watches.join_next(), if !operation_watches.is_empty() => {},
+            result = scans.join_next(), if !scans.is_empty() => {
+                if let Some(Err(error)) = result {
+                    log::warn!("Vulnerability scan task {active_scan:?} ended unexpectedly: {error}");
+                }
+                active_scan = None;
+            },
             _ = image_checks.join_next(), if !image_checks.is_empty() => {},
             _ = heartbeat.tick() => {
                 queue(sender, Payload::Heartbeat(Heartbeat { sent_at: Some(Timestamp::from(SystemTime::now())) }))?;
