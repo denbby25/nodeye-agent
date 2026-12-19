@@ -10,6 +10,7 @@ use std::{
 };
 
 use nodeye_agent::protocol::{HostProcess, HostProcessPage, ProcessSort, ReadHostProcesses};
+use nodeye_monitoring::docker::MAX_PROCESS_SEARCH_BYTES;
 use tokio::{sync::Mutex, task, time};
 
 use crate::repository::{
@@ -25,7 +26,7 @@ const MAX_COMMAND_BYTES: usize = 2048;
 #[derive(Clone)]
 pub(super) struct Processes {
     proc: PathBuf,
-    cached: Arc<Mutex<Option<Snapshot>>>,
+    cached: Arc<Mutex<Option<Arc<Snapshot>>>>,
 }
 
 struct Snapshot {
@@ -36,7 +37,6 @@ struct Snapshot {
     baseline: Arc<Baseline>,
 }
 
-#[derive(Clone)]
 struct ProcessSample {
     row: HostProcess,
     started: u64,
@@ -67,7 +67,7 @@ impl Processes {
         else {
             return response;
         };
-        if request.page == 0 {
+        if request.page == 0 || request.search.len() > MAX_PROCESS_SEARCH_BYTES {
             return response;
         }
         let mut cache = self.cached.lock().await;
@@ -98,26 +98,29 @@ impl Processes {
             else {
                 return response;
             };
-            *cache = Some(snapshot);
+            *cache = Some(Arc::new(snapshot));
         }
-        if let Some(snapshot) = cache.as_ref() {
-            let (page, page_count, rows) = snapshot.page(sort, request.page);
+        if let Some(snapshot) = cache.clone() {
             drop(cache);
             let proc = self.proc.clone();
-            let Ok(processes) = task::spawn_blocking(move || {
+            let Ok((page, page_count, processes)) = task::spawn_blocking(move || {
+                let search = request.search.trim().to_lowercase();
+                let (page, page_count, rows) = snapshot.page(sort, request.page, &proc, &search);
                 let timing = crate::host::read_uptime(&proc)
                     .zip(NonZeroU64::new(rustix::param::clock_ticks_per_second()));
-                rows.into_iter()
-                    .map(|mut process| {
+                let processes = rows
+                    .into_iter()
+                    .map(|process| {
+                        let mut row = process.row.clone();
                         let path = proc.join(process.row.pid.to_string());
-                        process.row.command_line = command_line(&path, process.started);
-                        process.row.uptime_seconds =
-                            timing.and_then(|(uptime, ticks_per_second)| {
-                                process_uptime(uptime, process.started, ticks_per_second)
-                            });
-                        process.row
+                        row.command_line = command_line(&path, process.started);
+                        row.uptime_seconds = timing.and_then(|(uptime, ticks_per_second)| {
+                            process_uptime(uptime, process.started, ticks_per_second)
+                        });
+                        row
                     })
-                    .collect()
+                    .collect();
+                (page, page_count, processes)
             })
             .await
             else {
@@ -133,31 +136,47 @@ impl Processes {
 }
 
 impl Snapshot {
-    fn page(&self, sort: ProcessSort, requested: u32) -> (u32, u32, Vec<ProcessSample>) {
-        let page_count = self.cpu.len().div_ceil(PAGE_SIZE);
-        let page = (requested as usize).min(page_count.max(1));
-        let start = (page - 1) * PAGE_SIZE;
+    fn page(
+        &self,
+        sort: ProcessSort,
+        requested: u32,
+        proc: &Path,
+        search: &str,
+    ) -> (u32, u32, Vec<&ProcessSample>) {
         let order = match sort {
             ProcessSort::Memory => Some(&self.memory),
             ProcessSort::Name => Some(&self.names),
             _ => None,
         };
-        let processes = match order {
-            Some(indices) => indices
-                .iter()
-                .skip(start)
-                .take(PAGE_SIZE)
-                .map(|&index| self.cpu[index].clone())
-                .collect(),
-            None => self
-                .cpu
-                .iter()
-                .skip(start)
-                .take(PAGE_SIZE)
-                .cloned()
-                .collect(),
-        };
-        (page as u32, page_count as u32, processes)
+        let rows =
+            (0..self.cpu.len()).map(|index| &self.cpu[order.map_or(index, |order| order[index])]);
+        if search.is_empty() {
+            return process_page(rows, self.cpu.len(), requested);
+        }
+        let matches: Vec<_> = rows.filter(|row| row.matches(proc, search)).collect();
+        let total = matches.len();
+        process_page(matches.into_iter(), total, requested)
+    }
+}
+
+fn process_page<T>(
+    rows: impl Iterator<Item = T>,
+    total: usize,
+    requested: u32,
+) -> (u32, u32, Vec<T>) {
+    let page_count = total.div_ceil(PAGE_SIZE);
+    let page = (requested as usize).min(page_count.max(1));
+    let rows = rows.skip((page - 1) * PAGE_SIZE).take(PAGE_SIZE);
+    (page as u32, page_count as u32, rows.collect())
+}
+
+impl ProcessSample {
+    fn matches(&self, proc: &Path, search: &str) -> bool {
+        let pid = self.row.pid.to_string();
+        self.row.name.to_lowercase().contains(search)
+            || pid.contains(search)
+            || command_line(&proc.join(pid), self.started)
+                .is_some_and(|command| command.to_lowercase().contains(search))
     }
 }
 
@@ -543,7 +562,7 @@ mod tests {
                 processes: HashMap::new(),
             }),
         };
-        let (page, count, rows) = snapshot.page(ProcessSort::Cpu, 99);
+        let (page, count, rows) = snapshot.page(ProcessSort::Cpu, 99, Path::new(""), "");
         assert_eq!((page, count), (2, 2));
         assert_eq!(
             rows.iter()
@@ -551,8 +570,39 @@ mod tests {
                 .collect::<Vec<_>>(),
             [11, 12]
         );
-        let (_, _, rows) = snapshot.page(ProcessSort::Memory, 1);
+        let (_, _, rows) = snapshot.page(ProcessSort::Memory, 1, Path::new(""), "");
         assert_eq!(rows.len(), 10);
         assert_eq!(rows[0].row.pid, 12);
+    }
+
+    #[test]
+    fn process_search_filters_commands_before_pagination() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let proc = directory.path();
+        for pid in 1..=12 {
+            let path = proc.join(pid.to_string());
+            fs::create_dir(&path)?;
+            fs::write(
+                path.join("stat"),
+                format!("{pid} (worker) R 1 2 3 4 5 6 7 8 9 10 0 0 14 15 16 17 18 19 201 0"),
+            )?;
+            let memory = if pid < 11 { 100 + pid } else { pid };
+            fs::write(path.join("status"), format!("VmRSS:\t{memory} kB\n"))?;
+            if pid >= 11 {
+                fs::write(path.join("cmdline"), b"worker\0--Queue=Reports\0")?;
+            }
+        }
+
+        let snapshot = sample(proc, &Baseline::default(), true)?;
+        let (page, count, rows) = snapshot.page(ProcessSort::Memory, 1, proc, "queue=reports");
+        assert_eq!((page, count), (1, 1));
+        assert_eq!(
+            rows.iter().map(|row| row.row.pid).collect::<Vec<_>>(),
+            [12, 11]
+        );
+        let (page, count, rows) = snapshot.page(ProcessSort::Cpu, 1, proc, "absent");
+        assert_eq!((page, count), (1, 0));
+        assert!(rows.is_empty());
+        Ok(())
     }
 }
