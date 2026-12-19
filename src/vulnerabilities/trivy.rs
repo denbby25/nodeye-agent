@@ -1,14 +1,16 @@
 use std::{fmt, process::Stdio, time::Duration};
 
 use log::Level;
+use serde::de::DeserializeOwned;
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
-    process::Command,
+    process::{ChildStdout, Command},
     time::{Instant, timeout, timeout_at},
 };
 use uuid::Uuid;
 
-const MAX_REPORT_OUTPUT: u64 = 32 * 1024 * 1024;
+pub(super) const MAX_REPORT_OUTPUT: u64 = 32 * 1024 * 1024;
+pub(super) const REPORT_TOO_LARGE: &str = "Trivy report exceeded the supported size.";
 const MAX_LOG_LINE: usize = 4096;
 
 #[derive(Clone, Copy)]
@@ -26,14 +28,13 @@ impl fmt::Display for Trace<'_> {
     }
 }
 
-/// Route subprocess diagnostics through the agent logger as they arrive. Only
-/// the JSON report is captured for parsing.
-pub(super) async fn execute(
+/// Drain diagnostics concurrently while the caller reads the command's output.
+pub(super) async fn execute<'a, T>(
     command: &mut Command,
-    trace: Trace<'_>,
+    trace: Trace<'a>,
     deadline: Instant,
-    capture_report: bool,
-) -> Result<Vec<u8>, &'static str> {
+    read: impl AsyncFnOnce(ChildStdout, Trace<'a>) -> Result<T, &'static str>,
+) -> Result<T, &'static str> {
     let start = Instant::now();
     if deadline <= start {
         log::warn!("{trace}: scan deadline reached before starting subprocess");
@@ -59,7 +60,7 @@ pub(super) async fn execute(
 
     let outcome = timeout_at(deadline, async {
         tokio::try_join!(
-            read_stdout(stdout, trace, capture_report),
+            read(stdout, trace),
             forward_logs(stderr, trace, "stderr"),
             async { child.wait().await.map_err(|_| "Could not wait for Trivy.") }
         )
@@ -67,12 +68,12 @@ pub(super) async fn execute(
     .await;
 
     match outcome {
-        Ok(Ok((bytes, (), status))) if status.success() => {
+        Ok(Ok((output, (), status))) if status.success() => {
             log::info!(
                 "{trace}: completed in {:.1}s",
                 start.elapsed().as_secs_f64()
             );
-            Ok(bytes)
+            Ok(output)
         }
         Ok(Ok((_, (), status))) => {
             log::warn!(
@@ -97,15 +98,14 @@ pub(super) async fn execute(
     }
 }
 
-async fn read_stdout(
-    stdout: impl AsyncRead + Unpin,
+pub(super) async fn log_stdout(stdout: ChildStdout, trace: Trace<'_>) -> Result<(), &'static str> {
+    forward_logs(stdout, trace, "stdout").await
+}
+
+pub(super) async fn read_json<T: DeserializeOwned + Send + 'static>(
+    stdout: ChildStdout,
     trace: Trace<'_>,
-    capture_report: bool,
-) -> Result<Vec<u8>, &'static str> {
-    if !capture_report {
-        forward_logs(stdout, trace, "stdout").await?;
-        return Ok(Vec::new());
-    }
+) -> Result<T, &'static str> {
     let mut bytes = Vec::new();
     stdout
         .take(MAX_REPORT_OUTPUT + 1)
@@ -113,9 +113,25 @@ async fn read_stdout(
         .await
         .map_err(|_| "Could not read the Trivy report.")?;
     if bytes.len() as u64 > MAX_REPORT_OUTPUT {
-        return Err("Trivy report exceeded the supported size.");
+        return Err(REPORT_TOO_LARGE);
     }
-    Ok(bytes)
+    tokio::task::spawn_blocking(move || serde_json::from_slice(&bytes))
+        .await
+        .map_err(|_| {
+            log::warn!("{trace}: failed to join report parsing task");
+            "Could not read the Trivy report."
+        })?
+        .map_err(|error| invalid_report(trace, error))
+}
+
+pub(super) fn invalid_report(trace: Trace<'_>, error: serde_json::Error) -> &'static str {
+    log::warn!(
+        "{trace}: invalid JSON report at line {}, column {} ({:?} error)",
+        error.line(),
+        error.column(),
+        error.classify(),
+    );
+    "Trivy returned an invalid report."
 }
 
 async fn forward_logs(
@@ -287,11 +303,11 @@ mod tests {
             &mut command,
             trace,
             Instant::now() + Duration::from_secs(5),
-            true,
+            read_json::<serde_json::Value>,
         )
         .await
         .unwrap();
-        assert_eq!(report, br#"{"Results": []}"#);
+        assert_eq!(report, serde_json::json!({"Results": []}));
         command = Command::new("sh");
         command.args([
             "-c",
@@ -301,7 +317,7 @@ mod tests {
             &mut command,
             trace,
             Instant::now() + Duration::from_secs(5),
-            false,
+            log_stdout,
         )
         .await;
         assert_eq!(result, Err("Trivy could not scan this target."));

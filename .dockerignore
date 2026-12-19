@@ -10,6 +10,8 @@
 !src/recreate/worker.rs
 !src/repository/activity.rs
 !src/storage/directory.rs
+!src/vulnerabilities/host_report.rs
+!src/vulnerabilities/host_report.tpl
 !src/vulnerabilities/trivy.rs
 !src/session/*.rs
 !src/uptime/*.rs
