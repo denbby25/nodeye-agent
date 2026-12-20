@@ -71,7 +71,17 @@ pub(crate) async fn prepare(
         .ok_or_else(timed_out_before_replacement)?;
     if pull {
         reporter.step(OperationPhase::Pulling, "Pulling the configured image");
-        match time::timeout_at(prepare_by, pull_image(client, &reference, reporter)).await {
+        match time::timeout_at(
+            prepare_by,
+            pull_image(
+                client,
+                &reference,
+                reporter,
+                request.registry_credential.as_ref(),
+            ),
+        )
+        .await
+        {
             Ok(Ok(())) => {}
             Ok(Err(message)) => return Err(failed(&message).into()),
             Err(_) => return Err(timed_out_before_replacement().into()),
