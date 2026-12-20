@@ -123,20 +123,29 @@ impl Writer<'_> {
 }
 
 impl Scanner {
-    pub(super) async fn send_batches(&self, request: Uuid, sender: &mpsc::Sender<AgentFrame>) {
+    pub(super) async fn send_batches(
+        &self,
+        request: Uuid,
+        sender: &mpsc::Sender<AgentFrame>,
+        container: &str,
+    ) {
         let writer = Writer {
             request,
             sender,
             targets: BatchBuffer::new(br#"{"kind":"targets","data":["#),
             findings: BatchBuffer::new(br#"{"kind":"findings","data":["#),
         };
-        match self.stream_report(writer).await {
+        match self.stream_report(writer, container).await {
             Ok(()) => log::info!("Trivy scan {request}: report batches queued for delivery"),
             Err(_) => log::warn!("Trivy scan {request}: could not finish sending report batches"),
         }
     }
 
-    async fn stream_report(&self, mut writer: Writer<'_>) -> Result<(), StreamError> {
+    async fn stream_report(
+        &self,
+        mut writer: Writer<'_>,
+        container: &str,
+    ) -> Result<(), StreamError> {
         let request = writer.request;
         let sender = writer.sender;
         let deadline = tokio::time::Instant::now() + SCAN_TIMEOUT - TRANSPORT_RESERVE;
@@ -144,28 +153,53 @@ impl Scanner {
         let mut last_check = self.last_db_check.lock().await;
         *last_check = Some(tokio::time::Instant::now());
         let (vulnerability, java) = self.refresh_databases(Some(request), deadline).await;
-        if !vulnerability {
+        if !vulnerability || (!container.is_empty() && !java) {
             return writer
                 .finish(ReportStatus {
-                    error: Some("Trivy could not refresh its vulnerability database.".into()),
+                    error: Some(if vulnerability {
+                        JAVA_ERROR.into()
+                    } else {
+                        "Trivy could not refresh its vulnerability database.".into()
+                    }),
                     ..ReportStatus::default()
                 })
                 .await;
         }
 
-        send_progress(sender, request, Phase::HostPackages, 0, 0);
-        let host_args = self.host_args().await;
-        let host_error = match self
-            .stream_trivy(&mut writer, "host package scan", deadline, host_args, None)
-            .await
-        {
-            Ok(()) => None,
-            Err(StreamError::Trivy(error)) => Some(error.to_owned()),
-            Err(StreamError::Delivery) => return Err(StreamError::Delivery),
+        let host_error = if container.is_empty() {
+            send_progress(sender, request, Phase::HostPackages, 0, 0);
+            let host_args = self.host_args().await;
+            match self
+                .stream_trivy(&mut writer, "host package scan", deadline, host_args, None)
+                .await
+            {
+                Ok(()) => None,
+                Err(StreamError::Trivy(error)) => Some(error.to_owned()),
+                Err(StreamError::Delivery) => return Err(StreamError::Delivery),
+            }
+        } else {
+            None
         };
         send_progress(sender, request, Phase::DockerImages, 0, 0);
         let docker_error = match self.docker_images(request).await {
-            Ok(images) => {
+            Ok(mut images) => {
+                if !container.is_empty() {
+                    images.retain(|_, targets| {
+                        targets
+                            .iter()
+                            .any(|target| target.container.as_deref() == Some(container))
+                    });
+                    if images.is_empty() {
+                        return writer
+                            .finish(ReportStatus {
+                                error: Some(
+                                    "The replacement container is no longer available.".into(),
+                                ),
+                                ..ReportStatus::default()
+                            })
+                            .await;
+                    }
+                }
                 let count = u32::try_from(images.len()).unwrap_or(u32::MAX);
                 for (index, (image, containers)) in images.into_iter().enumerate() {
                     let current = u32::try_from(index + 1).unwrap_or(u32::MAX);

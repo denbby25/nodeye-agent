@@ -124,6 +124,7 @@ impl Scanner {
         request: Uuid,
         sender: mpsc::Sender<AgentFrame>,
         batched: bool,
+        container: String,
     ) {
         let mut run = ScanRun {
             id: request,
@@ -131,8 +132,8 @@ impl Scanner {
             finished: false,
         };
         log::info!("Starting Trivy scan {request}");
-        if batched {
-            self.send_batches(request, &sender).await;
+        if batched || !container.is_empty() {
+            self.send_batches(request, &sender, &container).await;
             run.finished = true;
             return;
         }

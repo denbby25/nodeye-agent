@@ -120,6 +120,7 @@ pub async fn run(
     }
     if services.scanner.is_some() {
         capabilities.push(Capability::VulnerabilityScan);
+        capabilities.push(Capability::TargetedVulnerabilityScan);
     }
     let hello = AgentHello {
         agent_id: enrollment.into(),
@@ -413,7 +414,7 @@ async fn drive(
                                 active_scan = Some(id);
                                 let scanner = scanner.clone();
                                 let sender = history_sender.clone();
-                                scans.spawn(async move { scanner.send(id, sender, request.batched_report).await });
+                                scans.spawn(async move { scanner.send(id, sender, request.batched_report, request.container_id).await });
                             } else {
                                 log::warn!("Vulnerability scan {id} ignored; Trivy is unavailable");
                             }
