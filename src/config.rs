@@ -239,6 +239,20 @@ impl Config {
         Ok(endpoint)
     }
 
+    pub fn secure_registry_connection(&self) -> bool {
+        Url::parse(&self.server_url).is_ok_and(|url| {
+            url.scheme() == "https"
+                || (url.scheme() == "http"
+                    && url.host_str().is_some_and(|host| {
+                        host == "localhost"
+                            || host
+                                .trim_matches(['[', ']'])
+                                .parse::<std::net::IpAddr>()
+                                .is_ok_and(|ip| ip.is_loopback())
+                    }))
+        })
+    }
+
     pub fn poll_timeout(&self) -> Duration {
         Duration::from_millis(self.poll_timeout_ms)
     }

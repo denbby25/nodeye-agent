@@ -71,6 +71,7 @@ impl RemoteDocker {
             request_id,
             expected_docker_id,
             deadline,
+            registry_credential,
         } = request;
         let mut reply = ImageCheckResult {
             request_id,
@@ -86,7 +87,12 @@ impl RemoteDocker {
             .unwrap_or_default()
             .min(Duration::from_secs(15));
         if let Ok(Ok(Some(checked))) = time::timeout(budget, async {
-            image_updates::check(&self.client()?, &reply.docker_id).await
+            image_updates::check(
+                &self.client()?,
+                &reply.docker_id,
+                registry_credential.as_ref(),
+            )
+            .await
         })
         .await
         {
@@ -400,7 +406,12 @@ impl RemoteDocker {
         request: ExecuteContainerOperation,
         reporter: &mut Reporter<'_>,
     ) -> OperationResult {
-        let bytes = request.encode_to_vec();
+        // Registry secrets are transient. Recovery only needs the operation identity and target.
+        let bytes = ExecuteContainerOperation {
+            registry_credential: None,
+            ..request.clone()
+        }
+        .encode_to_vec();
         let id = &request.operation_id;
         match self.repository.claim_operation(id, &bytes).await {
             Ok(true) => {}
@@ -569,7 +580,17 @@ impl RemoteDocker {
                 format!("{reference}:latest")
             };
             reporter.step(OperationPhase::Pulling, "Pulling the updated image");
-            return match time::timeout_at(expires, pull_image(&client, &tag, reporter)).await {
+            return match time::timeout_at(
+                expires,
+                pull_image(
+                    &client,
+                    &tag,
+                    reporter,
+                    request.registry_credential.as_ref(),
+                ),
+            )
+            .await
+            {
                 Ok(Ok(())) => success(),
                 Ok(Err(message)) => result(
                     OperationOutcome::Failed,
@@ -956,11 +977,12 @@ pub(crate) async fn pull_image(
     client: &Docker,
     reference: &str,
     reporter: &mut Reporter<'_>,
+    supplied: Option<&nodeye_agent::protocol::RegistryCredential>,
 ) -> Result<(), String> {
     let options = CreateImageOptionsBuilder::new()
         .from_image(reference)
         .build();
-    let credentials = crate::registry_auth::credentials(reference).await?;
+    let credentials = crate::registry_auth::resolve(reference, supplied).await?;
     let mut stream = client.create_image(Some(options), None, credentials);
     let mut output = PullOutput::default();
     while let Some(item) = stream.next().await {
@@ -968,10 +990,16 @@ pub(crate) async fn pull_image(
         if let Some(message) = pull_error(&info) {
             return Err(message);
         }
-        if let Some(line) = pull_line(&info)
-            && output.observe(Instant::now(), &line)
-        {
-            reporter.output(&format!("{line}\n"));
+        if let Some(line) = pull_line(&info) {
+            let line = match supplied {
+                Some(credential) if !credential.password.is_empty() => {
+                    line.replace(&credential.password, "[redacted]")
+                }
+                _ => line,
+            };
+            if output.observe(Instant::now(), &line) {
+                reporter.output(&format!("{line}\n"));
+            }
         }
     }
     Ok(())
@@ -1046,7 +1074,7 @@ fn pull_failure_message(status: u16, message: &str) -> &'static str {
         .iter()
         .any(|marker| message.contains(marker))
     {
-        "Registry authentication failed. Check the agent's Docker credentials."
+        "Registry authentication failed. Check Docker credentials."
     } else if message.contains("manifest unknown") {
         "The configured image could not be found in the registry."
     } else {
@@ -1107,7 +1135,7 @@ mod tests {
             pull_failure(DockerClientError::DockerStreamError {
                 error: "unauthorized: secret-value".into()
             }),
-            "Registry authentication failed. Check the agent's Docker credentials."
+            "Registry authentication failed. Check Docker credentials."
         );
     }
 

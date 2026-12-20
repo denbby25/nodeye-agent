@@ -112,6 +112,9 @@ pub async fn run(
         Capability::ImageUpdateCheck,
         Capability::Uptime,
     ];
+    if config.secure_registry_connection() {
+        capabilities.push(Capability::RegistryCredentials);
+    }
     if config.monitor_host_network {
         capabilities.push(Capability::HostNetwork);
     }

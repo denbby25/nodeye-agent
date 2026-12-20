@@ -7,7 +7,11 @@ pub struct ImageCheck {
     pub matches: bool,
 }
 
-pub async fn check(client: &Docker, id: &str) -> Result<Option<ImageCheck>, Error> {
+pub async fn check(
+    client: &Docker,
+    id: &str,
+    supplied: Option<&nodeye_agent::protocol::RegistryCredential>,
+) -> Result<Option<ImageCheck>, Error> {
     let container = client.inspect_container(id, None).await?;
     if container.id.as_deref() != Some(id) {
         return Ok(None);
@@ -45,7 +49,7 @@ pub async fn check(client: &Docker, id: &str) -> Result<Option<ImageCheck>, Erro
             return Ok(None);
         }
     }
-    let credentials = crate::registry_auth::credentials(&reference)
+    let credentials = crate::registry_auth::resolve(&reference, supplied)
         .await
         .map_err(|message| Error::DockerResponseServerError {
             status_code: 401,
@@ -137,7 +141,11 @@ mod tests {
 
     #[tokio::test]
     async fn reports_updates_after_a_pull_moves_the_repository_digest() {
-        use axum::{Json, Router, http::Uri};
+        use axum::{
+            Json, Router,
+            http::{HeaderMap, Uri},
+        };
+        use base64::{Engine, engine::general_purpose::STANDARD};
         use serde_json::json;
 
         let directory = tempfile::tempdir().unwrap();
@@ -150,7 +158,7 @@ mod tests {
         let router = Router::new().fallback({
             let digest = digest.clone();
             let old = old.clone();
-            move |uri: Uri| {
+            move |uri: Uri, headers: HeaderMap| {
                 let digest = digest.clone();
                 let old = old.clone();
                 let latest = latest.clone();
@@ -159,6 +167,10 @@ mod tests {
                     Json(if path.contains("/containers/") {
                         json!({"Id":"test-container","Image":old,"Config":{"Image":reference}})
                     } else if path.contains("/distribution/") {
+                        let auth = headers.get("x-registry-auth").unwrap().to_str().unwrap();
+                        let auth: serde_json::Value = serde_json::from_slice(&STANDARD.decode(auth).unwrap()).unwrap();
+                        assert_eq!(auth["username"], "robot");
+                        assert_eq!(auth["password"], "private-token");
                         json!({"Descriptor":{"digest":digest},"Platforms":[]})
                     } else if path.contains(&"a".repeat(64)) {
                         json!({"Id":old,"Os":"linux","Architecture":"arm64","RepoDigests":[]})
@@ -172,7 +184,15 @@ mod tests {
         let docker =
             Docker::connect_with_socket(socket.to_str().unwrap(), 5, bollard::API_DEFAULT_VERSION)
                 .unwrap();
-        let result = check(&docker, "test-container").await.unwrap().unwrap();
+        let credential = nodeye_agent::protocol::RegistryCredential {
+            registry: "registry.example".into(),
+            username: "robot".into(),
+            password: "private-token".into(),
+        };
+        let result = check(&docker, "test-container", Some(&credential))
+            .await
+            .unwrap()
+            .unwrap();
         assert!(!result.matches);
         assert_eq!(result.current, None);
         assert_eq!(result.registry, digest);

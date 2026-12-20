@@ -21,6 +21,32 @@ struct DockerConfig {
     creds_store: String,
 }
 
+pub(crate) async fn resolve(
+    reference: &str,
+    supplied: Option<&nodeye_agent::protocol::RegistryCredential>,
+) -> Result<Option<DockerCredentials>, &'static str> {
+    let Some(supplied) = supplied else {
+        return credentials(reference).await;
+    };
+    if nodeye_monitoring::registry_credentials::reference_registry(reference).as_deref()
+        != Some(supplied.registry.as_str())
+    {
+        return Err(
+            "The configured image registry changed. Refresh Docker inventory and try again.",
+        );
+    }
+    Ok(Some(DockerCredentials {
+        username: Some(supplied.username.clone()),
+        password: Some(supplied.password.clone()),
+        serveraddress: Some(if supplied.registry == "docker.io" {
+            HUB.into()
+        } else {
+            supplied.registry.clone()
+        }),
+        ..Default::default()
+    }))
+}
+
 pub(crate) async fn credentials(
     reference: &str,
 ) -> Result<Option<DockerCredentials>, &'static str> {
@@ -199,6 +225,31 @@ async fn helper_credentials(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn supplied_credentials_never_cross_registry_boundaries() {
+        let supplied = nodeye_agent::protocol::RegistryCredential {
+            registry: "registry.example:5000".into(),
+            username: "user".into(),
+            password: "private-token".into(),
+        };
+        let auth = resolve("registry.example:5000/team/image:latest", Some(&supplied))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(auth.password.as_deref(), Some("private-token"));
+        assert!(
+            resolve("registry.example/team/image:latest", Some(&supplied))
+                .await
+                .is_err()
+        );
+        assert!(
+            resolve("other.example:5000/team/image:latest", Some(&supplied))
+                .await
+                .is_err()
+        );
+        assert!(resolve("user/image", Some(&supplied)).await.is_err());
+    }
 
     #[tokio::test]
     async fn selects_credentials_only_for_the_matching_registry() {
