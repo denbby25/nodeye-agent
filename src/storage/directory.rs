@@ -7,7 +7,11 @@ use std::{
         unix::ffi::OsStrExt,
     },
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -29,6 +33,7 @@ const OPEN_DIR: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
+const MAX_STORAGE_WORKERS: usize = 4;
 
 pub(crate) struct DirectoryReader {
     root: Option<PathBuf>,
@@ -147,14 +152,14 @@ struct RankedEntry {
     directory: bool,
 }
 
-struct DirectoryWalk<F> {
+struct DirectoryWalk<'a, F> {
     device: Dev,
-    nested: HashSet<PathBuf>,
+    nested: &'a HashSet<PathBuf>,
     stopped: F,
     partial: bool,
 }
 
-impl<F: Fn() -> bool> DirectoryWalk<F> {
+impl<F: Fn() -> bool> DirectoryWalk<'_, F> {
     fn next_entry(
         &mut self,
         directory: &mut Dir,
@@ -193,7 +198,7 @@ impl<F: Fn() -> bool> DirectoryWalk<F> {
 
     fn entry_bytes(
         &mut self,
-        parent: &Dir,
+        parent: impl AsFd,
         path: &mut PathBuf,
         name: &CStr,
         stat: &Stat,
@@ -216,7 +221,10 @@ impl<F: Fn() -> bool> DirectoryWalk<F> {
                     if FileType::from_raw_mode(metadata.st_mode) == FileType::Directory {
                         total = total.saturating_add(bytes);
                         let name = child.file_name();
-                        match open_measured_dir(directory, name, &metadata) {
+                        match directory
+                            .fd()
+                            .and_then(|fd| open_measured_dir(fd, name, &metadata))
+                        {
                             Ok(opened) => {
                                 path.push(OsStr::from_bytes(name.to_bytes()));
                                 directories.push(opened);
@@ -252,8 +260,8 @@ fn allocated_bytes(stat: &Stat) -> u64 {
         .saturating_mul(512)
 }
 
-fn open_measured_dir(parent: &Dir, name: &CStr, stat: &Stat) -> io::Result<Dir> {
-    let fd = open_child(parent.fd()?, name)?;
+fn open_measured_dir(parent: impl AsFd, name: &CStr, stat: &Stat) -> io::Result<Dir> {
+    let fd = open_child(parent, name)?;
     // The entry may have been renamed or replaced since statat.
     let opened = fstat(&fd)?;
     if opened.st_dev != stat.st_dev || opened.st_ino != stat.st_ino {
@@ -300,7 +308,7 @@ fn stream_directory(
     let mut directory = Dir::new(fd).map_err(|_| ReadFailed)?;
     let mut walk = DirectoryWalk {
         device,
-        nested,
+        nested: &nested,
         stopped,
         partial: false,
     };
@@ -343,40 +351,75 @@ fn stream_directory(
             ..Default::default()
         })?;
     }
-    for name in folders {
-        if stopped() {
-            return Err(TimedOut);
-        }
-        let child = CString::new(name.as_str()).map_err(|_| ReadFailed)?;
-        let bytes = match statat(
-            directory.fd().map_err(|_| ReadFailed)?,
-            child.as_c_str(),
-            AtFlags::SYMLINK_NOFOLLOW,
-        ) {
-            Ok(stat)
-                if stat.st_dev == device
-                    && FileType::from_raw_mode(stat.st_mode) == FileType::Directory =>
-            {
-                walk.entry_bytes(&directory, &mut path, &child, &stat, &mut HashSet::new())?
-            }
-            _ => {
-                walk.partial = true;
-                0
-            }
+    let workers = thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+        .min(MAX_STORAGE_WORKERS)
+        .min(folders.len());
+    let folders = Mutex::new(folders.into_iter());
+    let partial = AtomicBool::new(walk.partial);
+    let parent = directory.fd().map_err(|_| ReadFailed)?;
+    // Each worker walks one sibling at a time, sharing only the pending names
+    // and the result channel. Nested-directory and hard-link state stays local.
+    let measure = || -> Result<(), StorageReadError> {
+        let mut path = path.clone();
+        let mut walk = DirectoryWalk {
+            device,
+            nested: &nested,
+            stopped,
+            partial: false,
         };
-        send(StoragePage {
-            rows: vec![StorageEntry {
-                name,
-                bytes,
-                directory: true,
-            }],
-            partial: walk.partial,
-            ..Default::default()
-        })?;
-    }
+        loop {
+            if stopped() {
+                return Err(TimedOut);
+            }
+            let name = folders.lock().map_err(|_| ReadFailed)?.next();
+            let Some(name) = name else {
+                return Ok(());
+            };
+            let child = CString::new(name.as_str()).map_err(|_| ReadFailed)?;
+            let bytes = match statat(parent, child.as_c_str(), AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat)
+                    if stat.st_dev == device
+                        && FileType::from_raw_mode(stat.st_mode) == FileType::Directory =>
+                {
+                    walk.entry_bytes(parent, &mut path, &child, &stat, &mut HashSet::new())?
+                }
+                _ => {
+                    walk.partial = true;
+                    0
+                }
+            };
+            partial.fetch_or(walk.partial, Ordering::Relaxed);
+            send(StoragePage {
+                rows: vec![StorageEntry {
+                    name,
+                    bytes,
+                    directory: true,
+                }],
+                partial: partial.load(Ordering::Relaxed),
+                ..Default::default()
+            })?;
+        }
+    };
+    thread::scope(|scope| {
+        let mut threads = Vec::new();
+        for _ in 1..workers {
+            // The existing blocking worker still runs if fewer threads can be started.
+            match thread::Builder::new().spawn_scoped(scope, measure) {
+                Ok(worker) => threads.push(worker),
+                Err(_) => break,
+            }
+        }
+        let mut result = measure();
+        for worker in threads {
+            result = result.and(worker.join().unwrap_or(Err(ReadFailed)));
+        }
+        result
+    })?;
     send(StoragePage {
         done: true,
-        partial: walk.partial,
+        partial: partial.load(Ordering::Relaxed),
         ..Default::default()
     })
 }
@@ -396,7 +439,7 @@ fn read_page(
     let mut directory_stream = Dir::new(fd).map_err(|_| ReadFailed)?;
     let mut walk = DirectoryWalk {
         device,
-        nested,
+        nested: &nested,
         stopped,
         partial: false,
     };
@@ -413,7 +456,7 @@ fn read_page(
         let bytes = if directory {
             // Count links within this folder independently of its siblings.
             walk.entry_bytes(
-                &directory_stream,
+                directory_stream.fd().map_err(|_| ReadFailed)?,
                 &mut path,
                 entry.file_name(),
                 &stat,
@@ -604,6 +647,11 @@ mod tests {
             fs::create_dir(&folder).unwrap();
             fs::write(folder.join("small"), [1; 32]).unwrap();
         }
+        // Count a shared inode independently in each sibling, but only once
+        // when it has multiple names inside the same sibling.
+        fs::remove_file(root.join("folder-1/small")).unwrap();
+        fs::hard_link(root.join("folder-0/small"), root.join("folder-1/small")).unwrap();
+        fs::hard_link(root.join("folder-0/small"), root.join("folder-0/duplicate")).unwrap();
         fs::File::create(root.join("empty")).unwrap();
         let request = ReadStorageDirectory {
             mount: root.to_str().unwrap().into(),
