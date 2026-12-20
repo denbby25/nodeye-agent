@@ -28,13 +28,18 @@ impl fmt::Display for Trace<'_> {
     }
 }
 
+pub(super) struct CommandOutput<T> {
+    pub(super) value: T,
+    pub(super) undetected_os: bool,
+}
+
 /// Drain diagnostics concurrently while the caller reads the command's output.
 pub(super) async fn execute<'a, T>(
     command: &mut Command,
     trace: Trace<'a>,
     deadline: Instant,
     read: impl AsyncFnOnce(ChildStdout, Trace<'a>) -> Result<T, &'static str>,
-) -> Result<T, &'static str> {
+) -> Result<CommandOutput<T>, &'static str> {
     let start = Instant::now();
     if deadline <= start {
         log::warn!("{trace}: scan deadline reached before starting subprocess");
@@ -66,14 +71,17 @@ pub(super) async fn execute<'a, T>(
     .await;
 
     match outcome {
-        Ok(Ok((output, (), status))) if status.success() => {
+        Ok(Ok((value, undetected_os, status))) if status.success() => {
             log::info!(
                 "{trace}: completed in {:.1}s",
                 start.elapsed().as_secs_f64()
             );
-            Ok(output)
+            Ok(CommandOutput {
+                value,
+                undetected_os,
+            })
         }
-        Ok(Ok((_, (), status))) => {
+        Ok(Ok((_, _, status))) => {
             log::warn!(
                 "{trace}: subprocess exited with {status} after {:.1}s",
                 start.elapsed().as_secs_f64()
@@ -97,7 +105,7 @@ pub(super) async fn execute<'a, T>(
 }
 
 pub(super) async fn log_stdout(stdout: ChildStdout, trace: Trace<'_>) -> Result<(), &'static str> {
-    forward_logs(stdout, trace).await
+    forward_logs(stdout, trace).await.map(|_| ())
 }
 
 pub(super) async fn read_json<T: DeserializeOwned + Send + 'static>(
@@ -135,11 +143,12 @@ pub(super) fn invalid_report(trace: Trace<'_>, error: serde_json::Error) -> &'st
 async fn forward_logs(
     mut stream: impl AsyncRead + Unpin,
     trace: Trace<'_>,
-) -> Result<(), &'static str> {
+) -> Result<bool, &'static str> {
     // Bound a single diagnostic line even if a subprocess emits no newlines.
     let mut buffer = [0; MAX_LOG_LINE];
     let mut line = Vec::with_capacity(MAX_LOG_LINE);
     let mut truncated = false;
+    let mut undetected_os = false;
     loop {
         let count = stream
             .read(&mut buffer)
@@ -151,7 +160,7 @@ async fn forward_logs(
         for &byte in &buffer[..count] {
             match byte {
                 b'\n' | b'\r' => {
-                    emit_line(&line, truncated, trace);
+                    undetected_os |= emit_line(&line, truncated, trace);
                     line.clear();
                     truncated = false;
                 }
@@ -160,13 +169,13 @@ async fn forward_logs(
             }
         }
     }
-    emit_line(&line, truncated, trace);
-    Ok(())
+    undetected_os |= emit_line(&line, truncated, trace);
+    Ok(undetected_os)
 }
 
-fn emit_line(bytes: &[u8], truncated: bool, trace: Trace<'_>) {
+fn emit_line(bytes: &[u8], truncated: bool, trace: Trace<'_>) -> bool {
     if bytes.is_empty() {
-        return;
+        return false;
     }
     let line = String::from_utf8_lossy(bytes);
     let (level, message) = diagnostic(&line);
@@ -174,6 +183,13 @@ fn emit_line(bytes: &[u8], truncated: bool, trace: Trace<'_>) {
         let suffix = if truncated { " [truncated]" } else { "" };
         log::log!(level, "{trace}: {message}{suffix}");
     }
+    !truncated
+        && level == Level::Info
+        && message.strip_prefix("Detected OS ").is_some_and(|fields| {
+            fields
+                .split_whitespace()
+                .any(|field| field == "family=\"none\"")
+        })
 }
 
 fn diagnostic(line: &str) -> (Level, String) {
@@ -294,7 +310,7 @@ mod tests {
         let mut command = Command::new("sh");
         command.args([
             "-c",
-            "printf '%s' '{\"Results\": []}'; printf 'diagnostic\\n' >&2",
+            "printf '%s' '{\"Results\": []}'; printf 'diagnostic\\n2026-12-19T15:04:02Z\\tINFO\\tDetected OS family=\"debian\" version=\"12\"\\n' >&2",
         ]);
         let report = execute(
             &mut command,
@@ -304,7 +320,22 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(report, serde_json::json!({"Results": []}));
+        assert_eq!(report.value, serde_json::json!({"Results": []}));
+        assert!(!report.undetected_os);
+        command = Command::new("sh");
+        command.args([
+            "-c",
+            "printf '%s' '{\"Results\": []}'; printf '2026-12-19T15:04:02Z\\tINFO\\tDetected OS family=\"none\" version=\"\"\\n' >&2",
+        ]);
+        let report = execute(
+            &mut command,
+            trace,
+            Instant::now() + Duration::from_secs(5),
+            read_json::<serde_json::Value>,
+        )
+        .await
+        .unwrap();
+        assert!(report.undetected_os);
         command = Command::new("sh");
         command.args([
             "-c",
@@ -317,7 +348,7 @@ mod tests {
             log_stdout,
         )
         .await;
-        assert_eq!(result, Err("Trivy could not scan this target."));
+        assert!(matches!(result, Err("Trivy could not scan this target.")));
         let entries = LOGS.0.lock().unwrap();
         for message in ["diagnostic", "[vulndb] database log", "failure"] {
             assert!(

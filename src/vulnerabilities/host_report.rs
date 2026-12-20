@@ -1,8 +1,11 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, io::ErrorKind, path::Path};
 
 use nodeye_monitoring::vulnerabilities::Target;
 use serde::Deserialize;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
+use tokio::{
+    fs,
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader},
+};
 
 use super::{
     TrivyFinding, clean, is_reportable_finding, sort_targets, to_finding,
@@ -11,6 +14,44 @@ use super::{
 
 pub(super) const TEMPLATE: &str = include_str!("host_report.tpl");
 const MAX_RECORD_BYTES: u64 = 64 * 1024;
+
+/// Some Debian-based hosts omit the version file used by Trivy's OS analyzer.
+pub(super) async fn fallback_distro(root: &Path, undetected_os: bool) -> Option<String> {
+    if !undetected_os {
+        return None;
+    }
+    let root = fs::canonicalize(root).await.ok()?;
+    let path = root.join("etc/os-release");
+    let path = match fs::read_link(&path).await {
+        Ok(target) if target.is_absolute() => root.join(target.strip_prefix("/").ok()?),
+        Err(error) if error.kind() == ErrorKind::NotFound => root.join("usr/lib/os-release"),
+        _ => path,
+    };
+    let path = fs::canonicalize(path).await.ok()?;
+    if !path.starts_with(&root) {
+        return None;
+    }
+    let metadata = fs::metadata(&path).await.ok()?;
+    if !metadata.is_file() || metadata.len() > 16 * 1024 {
+        return None;
+    }
+    let release = fs::read_to_string(path).await.ok()?;
+    let value = |key| {
+        release
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .rfind(|(name, _)| *name == key)
+            .map(|(_, value)| value.trim().trim_matches(['\'', '"']))
+    };
+    let version = value("VERSION_ID")?;
+    if value("ID") != Some("debian")
+        || version.is_empty()
+        || !version.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(format!("debian/{version}"))
+}
 
 #[derive(Deserialize)]
 pub(super) struct Record {
@@ -101,6 +142,44 @@ mod tests {
         request: None,
         phase: "host fixture",
     };
+
+    #[tokio::test]
+    async fn uses_host_os_release_only_when_trivy_cannot_detect_debian() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("etc")).await.unwrap();
+        fs::create_dir_all(root.join("usr/lib")).await.unwrap();
+        let release = root.join("usr/lib/os-release");
+        fs::write(&release, "ID=debian\nVERSION_ID=\"12\"\n")
+            .await
+            .unwrap();
+        let link = root.join("etc/os-release");
+        std::os::unix::fs::symlink("../usr/lib/os-release", &link).unwrap();
+        assert_eq!(
+            fallback_distro(root, true).await.as_deref(),
+            Some("debian/12")
+        );
+        assert_eq!(fallback_distro(root, false).await, None);
+        fs::remove_file(&link).await.unwrap();
+        std::os::unix::fs::symlink("/usr/lib/os-release", &link).unwrap();
+        assert_eq!(
+            fallback_distro(root, true).await.as_deref(),
+            Some("debian/12")
+        );
+        fs::remove_file(&link).await.unwrap();
+        assert_eq!(
+            fallback_distro(root, true).await.as_deref(),
+            Some("debian/12")
+        );
+        fs::write(&release, "ID=ubuntu\nVERSION_ID=\"24.04\"\n")
+            .await
+            .unwrap();
+        assert_eq!(fallback_distro(root, true).await, None);
+        fs::write(&release, "ID=debian\nVERSION_ID=unknown\n")
+            .await
+            .unwrap();
+        assert_eq!(fallback_distro(root, true).await, None);
+    }
 
     #[tokio::test]
     async fn host_report_keeps_high_and_critical_packages_and_merges_repeated_findings() {

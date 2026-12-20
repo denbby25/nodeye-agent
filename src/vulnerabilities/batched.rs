@@ -284,8 +284,11 @@ impl Scanner {
     ) -> Result<(), StreamError> {
         // Only read a successful subprocess's output into the report. The scratch file
         // releases its disk space on completion or cancellation.
-        let mut output = self
-            .run(
+        let mut output = if image.is_none() {
+            self.run_host(writer.request, deadline, args, spool_output)
+                .await
+        } else {
+            self.run(
                 Some(writer.request),
                 phase,
                 deadline,
@@ -293,7 +296,9 @@ impl Scanner {
                 spool_output,
             )
             .await
-            .map_err(StreamError::Trivy)?;
+            .map(|output| output.value)
+        }
+        .map_err(StreamError::Trivy)?;
         let trace = Trace {
             request: Some(writer.request),
             phase,
