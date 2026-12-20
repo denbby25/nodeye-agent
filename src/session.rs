@@ -38,6 +38,7 @@ use crate::{
 
 const HISTORY_SEND_TIMEOUT: Duration = Duration::from_secs(12);
 const HISTORY_READ_BUCKETS: i64 = 16;
+const STORAGE_BATCH_INTERVAL: Duration = Duration::from_millis(25);
 
 struct Services<'a> {
     remote: Arc<RemoteDocker>,
@@ -54,7 +55,7 @@ fn outbound_frames() -> (
 ) {
     let (sender, receiver) = mpsc::channel(64);
     let (history_sender, history_receiver) = mpsc::channel(4);
-    // A history burst must leave room for heartbeats and interactive replies.
+    // Bulk history and storage transfers must leave room for heartbeats and interactive replies.
     let frames = ReceiverStream::new(receiver).merge(ReceiverStream::new(history_receiver));
     (sender, history_sender, frames)
 }
@@ -482,7 +483,7 @@ async fn drive(
                         {
                             if active_storage.as_ref().is_none_or(|(_, task)| task.is_finished()) {
                                 let id = request.request_id.clone();
-                                let task = activity.spawn(stream_storage(storage.clone(), id.clone(), query.clone(), sender.clone()));
+                                let task = activity.spawn(stream_storage(storage.clone(), id.clone(), query.clone(), history_sender.clone()));
                                 active_storage = Some((id, task));
                             } else {
                                 queue(sender, Payload::ActivityHistory(wire::ActivityHistory {
@@ -712,24 +713,53 @@ async fn stream_storage(
     request: wire::ReadStorageDirectory,
     sender: mpsc::Sender<AgentFrame>,
 ) {
+    let batch_limit = request.limit as usize;
     let (pages, mut receiver) = mpsc::channel(4);
     let read = storage.stream(&id, request, pages);
     tokio::pin!(read);
     let mut finished = false;
     let mut heartbeat = time::interval(Duration::from_secs(10));
     heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut pending = None;
     loop {
-        let page = tokio::select! {
-            _ = &mut read, if !finished => {
-                finished = true;
-                continue;
+        let mut page = if let Some(page) = pending.take() {
+            page
+        } else {
+            tokio::select! {
+                _ = &mut read, if !finished => {
+                    finished = true;
+                    continue;
+                }
+                page = receiver.recv() => match page {
+                    Some(page) => page,
+                    None => return,
+                },
+                _ = heartbeat.tick() => wire::StoragePage::default(),
             }
-            page = receiver.recv() => match page {
-                Some(page) => page,
-                None => return,
-            },
-            _ = heartbeat.tick() => wire::StoragePage::default(),
         };
+        // Coalesce fast folder measurements while flushing a slow walk promptly.
+        // Listing batches and terminal/error frames retain their original order.
+        if !page.listing && !page.done && !page.rows.is_empty() {
+            let deadline = time::Instant::now() + STORAGE_BATCH_INTERVAL;
+            while page.rows.len() < batch_limit {
+                match time::timeout_at(deadline, receiver.recv()).await {
+                    Ok(Some(next))
+                        if !next.listing
+                            && !next.done
+                            && next.error() == wire::StorageReadError::Unspecified
+                            && next.rows.len() <= batch_limit - page.rows.len() =>
+                    {
+                        page.partial |= next.partial;
+                        page.rows.extend(next.rows);
+                    }
+                    Ok(Some(next)) => {
+                        pending = Some(next);
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
         let done = page.done;
         let frame = AgentFrame {
             payload: Some(Payload::ActivityHistory(wire::ActivityHistory {
@@ -896,6 +926,83 @@ mod tests {
                 _ => unreachable!("host charts exercised by this test"),
             }));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn large_storage_transfers_keep_heartbeats_moving() -> Result<(), Box<dyn Error>> {
+        let (sender, bulk_sender, mut stream) = outbound_frames();
+        let tmp = tempfile::tempdir()?;
+        for index in 0..2_000 {
+            std::fs::create_dir(tmp.path().join(format!("folder-{index}")))?;
+        }
+        let mut config = Config::default();
+        config.storage_paths = Some(vec![tmp.path().to_owned()]);
+        let request = wire::ReadStorageDirectory {
+            mount: tmp.path().to_str().unwrap().into(),
+            limit: 100,
+            progressive: true,
+            ..Default::default()
+        };
+        let transfer = tokio::spawn(stream_storage(
+            Arc::new(DirectoryReader::new(&config)),
+            Uuid::new_v4().to_string(),
+            request,
+            bulk_sender.clone(),
+        ));
+        time::timeout(Duration::from_secs(5), async {
+            while bulk_sender.capacity() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert!(!transfer.is_finished());
+        // A blocked storage consumer must not occupy the control queue.
+        queue(&sender, Payload::Heartbeat(Heartbeat::default()))?;
+        let mut heartbeat = false;
+        let mut listed = 0;
+        let mut measured = 0;
+        let mut measurement_frames = 0;
+        let mut data_frames = 0;
+        loop {
+            let frame = time::timeout(Duration::from_secs(5), stream.next())
+                .await?
+                .unwrap();
+            match frame.payload.unwrap() {
+                Payload::Heartbeat(_) => {
+                    assert!(data_frames <= 1);
+                    heartbeat = true;
+                }
+                Payload::ActivityHistory(response) => {
+                    let Some(wire::activity_history::Result::StorageDirectory(page)) =
+                        response.result
+                    else {
+                        panic!("expected storage page");
+                    };
+                    assert_eq!(page.error(), wire::StorageReadError::Unspecified);
+                    assert!(!page.partial);
+                    assert!(page.rows.len() <= 100);
+                    if page.listing {
+                        assert_eq!(measured, 0);
+                        listed += page.rows.len();
+                    } else if !page.rows.is_empty() {
+                        assert_eq!(listed, 2_000);
+                        measured += page.rows.len();
+                        measurement_frames += 1;
+                    }
+                    data_frames += 1;
+                    if page.done {
+                        break;
+                    }
+                }
+                _ => panic!("unexpected outbound frame"),
+            }
+        }
+        transfer.await?;
+        assert!(heartbeat);
+        assert_eq!(listed, 2_000);
+        assert_eq!(measured, 2_000);
+        assert!(measurement_frames < measured);
         Ok(())
     }
 
