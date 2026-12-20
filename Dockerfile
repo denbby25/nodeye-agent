@@ -8,10 +8,16 @@ COPY migrations ./migrations
 COPY src ./src
 RUN cargo build --locked --release
 
-FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 iputils-ping openssh-client && rm -rf /var/lib/apt/lists/*
+# Ubuntu LTS provides a patched OpenSSH client for SFTP monitoring (CVE-2026-60002).
+FROM ubuntu:26.04 AS runtime
+RUN apt-get update \
+    && apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends ca-certificates libssl3t64 libcap2-bin iputils-ping openssh-client \
+    && rm -rf /var/lib/apt/lists/*
 COPY --from=trivy /usr/local/bin/trivy /usr/local/bin/trivy
 RUN trivy --version
+
+FROM runtime
 COPY --from=build /build/target/release/nodeye-agent /usr/local/bin/nodeye-agent
 COPY LICENSE /usr/share/doc/nodeye-agent/
 COPY docs/licenses/trivy/LICENSE docs/licenses/trivy/NOTICE /usr/share/doc/nodeye-agent/trivy/

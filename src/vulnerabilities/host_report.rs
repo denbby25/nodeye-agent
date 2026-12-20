@@ -5,7 +5,7 @@ use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 
 use super::{
-    TrivyFinding, clean, is_critical_finding, sort_targets, to_finding,
+    TrivyFinding, clean, is_reportable_finding, sort_targets, to_finding,
     trivy::{MAX_REPORT_OUTPUT, REPORT_TOO_LARGE, Trace, invalid_report},
 };
 
@@ -41,7 +41,7 @@ pub(super) async fn next_record(
     Ok(Some((record, count)))
 }
 
-/// Read critical finding records Trivy writes one line at a time.
+/// Read vulnerability finding records Trivy writes one line at a time.
 pub(super) async fn read(
     stdout: impl AsyncRead + Unpin,
     trace: Trace<'_>,
@@ -53,7 +53,7 @@ pub(super) async fn read(
     while let Some((record, count)) = next_record(&mut stdout, &mut line, remaining, trace).await? {
         remaining -= count;
         let finding = to_finding(record.finding);
-        if is_critical_finding(&finding) {
+        if is_reportable_finding(&finding) {
             package(
                 &mut targets,
                 &record.ecosystem,
@@ -103,15 +103,21 @@ mod tests {
     };
 
     #[tokio::test]
-    async fn host_report_keeps_critical_packages_and_merges_repeated_findings() {
+    async fn host_report_keeps_high_and_critical_packages_and_merges_repeated_findings() {
         let output = br#"{"ecosystem":"alpine","finding":{"VulnerabilityID":"CVE-fixture","PkgName":"affected","InstalledVersion":"1","Severity":"CRITICAL"}}
 {"ecosystem":"alpine","finding":{"VulnerabilityID":"CVE-fixture","PkgName":"affected","InstalledVersion":"1","Severity":"CRITICAL"}}
-{"ecosystem":"npm","finding":{"VulnerabilityID":"CVE-other","PkgName":"affected","InstalledVersion":"4","Severity":"HIGH"}}
+{"ecosystem":"alpine","finding":{"VulnerabilityID":"CVE-other","PkgName":"high-only","InstalledVersion":"4","Severity":"HIGH"}}
+{"ecosystem":"alpine","finding":{"VulnerabilityID":"CVE-medium","PkgName":"medium-only","InstalledVersion":"4","Severity":"MEDIUM"}}
 "#;
         let targets = read(output.as_slice(), TRACE).await.unwrap();
-        assert_eq!(targets.len(), 1);
+        assert_eq!(targets.len(), 2);
         assert_eq!(targets[0].key, "alpine:affected");
         assert_eq!(targets[0].findings.len(), 1);
+        assert_eq!(targets[1].key, "alpine:high-only");
+        assert_eq!(
+            targets[1].findings[0].severity,
+            nodeye_monitoring::vulnerabilities::Severity::High
+        );
     }
 
     #[tokio::test]
