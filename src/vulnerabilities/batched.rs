@@ -13,7 +13,7 @@ use tokio::{
 
 use super::{
     AgentFrame, Payload, Phase, SCAN_TIMEOUT, Scanner, TRANSPORT_RESERVE, Trace, Uuid,
-    VulnerabilityChunk, clean, host_report, is_critical_finding, scan_flags, send_progress,
+    VulnerabilityChunk, clean, host_report, is_reportable_finding, scan_flags, send_progress,
     timeout, to_finding, valid_image,
 };
 
@@ -198,7 +198,7 @@ impl Scanner {
             .finish(ReportStatus {
                 error: None,
                 docker_error: docker_error.or_else(|| (!java).then(|| JAVA_ERROR.into())),
-                host_error: host_error.or_else(|| (!java).then(|| JAVA_ERROR.into())),
+                host_error,
             })
             .await
     }
@@ -218,6 +218,8 @@ impl Scanner {
             "image",
             "--image-src",
             "docker",
+            "--pkg-types",
+            "os,library",
             "--format",
             "template",
             "--template",
@@ -274,7 +276,7 @@ impl Scanner {
                 })?
         {
             let finding = to_finding(record.finding);
-            if !is_critical_finding(&finding) {
+            if !is_reportable_finding(&finding) {
                 continue;
             }
             let (source, group_key) = if let Some(image) = image {

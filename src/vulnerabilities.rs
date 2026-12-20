@@ -274,7 +274,7 @@ impl Scanner {
             return failed("Trivy could not refresh its vulnerability database.");
         }
         send_progress(sender, request, Phase::HostPackages, 0, 0);
-        let mut host = self.host(request, deadline).await;
+        let host = self.host(request, deadline).await;
         send_progress(sender, request, Phase::DockerImages, 0, 0);
         let mut docker = self.docker(request, deadline, sender).await;
         if !java {
@@ -282,7 +282,6 @@ impl Scanner {
                 "Trivy scan {request}: Java database refresh failed; reports may be incomplete"
             );
             const JAVA_ERROR: &str = "Trivy could not refresh its Java database.";
-            host.error.get_or_insert_with(|| JAVA_ERROR.to_owned());
             docker.error.get_or_insert_with(|| JAVA_ERROR.to_owned());
         }
         Report {
@@ -295,6 +294,10 @@ impl Scanner {
     async fn host_args(&self) -> Vec<OsString> {
         let mut args: Vec<_> = [
             "rootfs",
+            // Trivy reads distribution-specific package metadata directly in OS-only mode.
+            // Library detection would recursively traverse the host, including storage mounts.
+            "--pkg-types",
+            "os",
             "--format",
             "template",
             "--template",
@@ -450,10 +453,18 @@ impl Scanner {
             let current = u32::try_from(index + 1).unwrap_or(u32::MAX);
             send_progress(sender, request, Phase::DockerImages, current, image_count);
             let result = if valid_image(&image) {
-                let mut args: Vec<_> = ["image", "--image-src", "docker", "--format", "json"]
-                    .into_iter()
-                    .map(OsString::from)
-                    .collect();
+                let mut args: Vec<_> = [
+                    "image",
+                    "--image-src",
+                    "docker",
+                    "--pkg-types",
+                    "os,library",
+                    "--format",
+                    "json",
+                ]
+                .into_iter()
+                .map(OsString::from)
+                .collect();
                 args.extend(scan_flags());
                 args.push("--list-all-pkgs=false".into());
                 // Use the ID that the container actually runs, even if the tag has moved.
@@ -482,7 +493,7 @@ impl Scanner {
                         .into_iter()
                         .flat_map(|result| result.vulnerabilities.unwrap_or_default())
                         .map(to_finding)
-                        .filter(is_critical_finding)
+                        .filter(is_reportable_finding)
                         .collect();
                     findings.sort_unstable();
                     findings.dedup();
@@ -594,7 +605,11 @@ fn scan_flags() -> impl Iterator<Item = OsString> {
         "--scanners",
         "vuln",
         "--severity",
-        "CRITICAL",
+        "HIGH,CRITICAL",
+        "--detection-priority",
+        "precise",
+        "--ignore-status",
+        "not_affected",
         "--skip-db-update",
         "--skip-java-db-update",
         "--offline-scan",
@@ -651,8 +666,8 @@ fn to_finding(finding: TrivyFinding) -> Finding {
     }
 }
 
-fn is_critical_finding(finding: &Finding) -> bool {
-    finding.severity == Severity::Critical && !finding.id.is_empty()
+fn is_reportable_finding(finding: &Finding) -> bool {
+    matches!(finding.severity, Severity::Critical | Severity::High) && !finding.id.is_empty()
 }
 
 fn section_error(error: &str) -> Section {
