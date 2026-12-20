@@ -5,6 +5,7 @@ server_url = "https://api.nodeye.app"
 # Self-hosted HTTP is enabled by default. Set false to require HTTPS.
 # allow_insecure_server = false
 docker_socket = "/var/run/docker.sock"
+# Set DOCKER_CONFIG to a directory containing the registry login config.json.
 host_proc = "/proc"
 host_sys = "/sys"
 monitor_host_network = true

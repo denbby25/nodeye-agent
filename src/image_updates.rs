@@ -45,7 +45,15 @@ pub async fn check(client: &Docker, id: &str) -> Result<Option<ImageCheck>, Erro
             return Ok(None);
         }
     }
-    let remote = client.inspect_registry_image(&reference, None).await?;
+    let credentials = crate::registry_auth::credentials(&reference)
+        .await
+        .map_err(|message| Error::DockerResponseServerError {
+            status_code: 401,
+            message: message.into(),
+        })?;
+    let remote = client
+        .inspect_registry_image(&reference, credentials)
+        .await?;
     let digest = remote.descriptor.digest.unwrap_or_default();
     if !valid_digest(&digest) {
         return Ok(None);
@@ -109,13 +117,7 @@ pub(crate) fn canonical_tag(reference: &str) -> Option<String> {
 }
 
 fn canonical_repository(name: &str) -> String {
-    let (registry, path) = match name.split_once('/') {
-        Some(("index.docker.io", path)) => ("docker.io", path),
-        Some((registry, path)) if registry.contains(['.', ':']) || registry == "localhost" => {
-            (registry, path)
-        }
-        _ => ("docker.io", name),
-    };
+    let (registry, path) = crate::registry_auth::split_registry(name);
     if registry == "docker.io" && !path.contains('/') {
         format!("{registry}/library/{path}")
     } else {

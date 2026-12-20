@@ -11,6 +11,7 @@ mod image_updates;
 mod logging;
 mod network;
 mod recreate;
+mod registry_auth;
 mod remote_docker;
 mod repository;
 mod sensors;

@@ -22,6 +22,7 @@ On native Linux, copy [agent.example.toml](../agent.example.toml) to `agent.toml
 | `poll_timeout_ms` | `NODEYE_AGENT_POLL_TIMEOUT_MS` | Per-cycle collection budget from 1 to 999 ms. Defaults to 850 ms. |
 | `uptime_push_bind` | `NODEYE_AGENT_UPTIME_PUSH_BIND` | Optional agent listen address for private push checks. |
 | `uptime_push_url` | `NODEYE_AGENT_UPTIME_PUSH_URL` | Optional HTTP(S) origin the agent advertises to push senders. Requires a push listener. |
+| — | `DOCKER_CONFIG` | Directory containing Docker registry credentials in `config.json`. Defaults to the agent user’s `$HOME/.docker`. |
 | — | `NODEYE_LOG_LEVEL` | Log level. Defaults to `info`. Use `debug` for connection, chart history, and Docker diagnostics. |
 | — | `TZ` | IANA time zone override for diagnostics. The agent uses UTC until it receives the server time zone. |
 
@@ -30,6 +31,25 @@ For a self-hosted server, use the origin shown in the server console. For HTTPS,
 The agent reconnects with backoff if the stream ends. The connected agent can start, stop, restart, recreate, and remove containers through its Docker socket. Stop and Remove are disabled for Nodeye agent containers. A bridge-networked agent needs a published port only when a push listener is enabled and senders need to reach it from outside the container network.
 
 For container overrides, add variables under `services.agent.environment` in a local `compose.override.yaml`. Compose reads `.env` for interpolation. An entry there reaches the container only when the Compose file references it. For a private CA, also bind-mount the PEM file read-only at the configured container path.
+
+## Private container registries
+
+For a native agent, use `docker login` as the agent user or set `DOCKER_CONFIG` to a directory containing the login configuration. The agent uses the matching registry credentials for pulls and image-update checks. Docker credential helpers work when their executables and credential stores are accessible to the agent process.
+
+For an agent running in Docker, create a dedicated Docker configuration directory on the host and log in with a read-only registry token. Bind-mount the directory read-only and set the matching location in the container:
+
+```yaml
+services:
+  agent:
+    environment:
+      DOCKER_CONFIG: /run/nodeye/docker
+    volumes:
+      - /path/to/registry-config:/run/nodeye/docker:ro
+```
+
+Authenticate using `docker --config /path/to/registry-config login registry.example.com`. The configuration must contain usable inline credentials or a credential helper available inside the agent container. Keep the host directory private. Registry credentials stay on the agent host.
+
+In the container recreation confirmation, disable **Re-pull image** to use the configured image already available on the Docker host. Automatic updates always pull.
 
 ## Host network and disks
 
