@@ -63,6 +63,7 @@ struct TrivyFinding {
     #[serde(default)]
     fixed_version: String,
     severity: Severity,
+    title: Option<String>,
 }
 
 struct ScanRun {
@@ -663,6 +664,10 @@ fn to_finding(finding: TrivyFinding) -> Finding {
         package: clean(&finding.pkg_name),
         installed: clean(&finding.installed_version),
         fixed: clean(&finding.fixed_version),
+        title: finding
+            .title
+            .map(|title| clean(title.trim()))
+            .filter(|title| !title.is_empty()),
     }
 }
 

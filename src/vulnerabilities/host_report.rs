@@ -104,8 +104,8 @@ mod tests {
 
     #[tokio::test]
     async fn host_report_keeps_high_and_critical_packages_and_merges_repeated_findings() {
-        let output = br#"{"ecosystem":"alpine","finding":{"VulnerabilityID":"CVE-fixture","PkgName":"affected","InstalledVersion":"1","Severity":"CRITICAL"}}
-{"ecosystem":"alpine","finding":{"VulnerabilityID":"CVE-fixture","PkgName":"affected","InstalledVersion":"1","Severity":"CRITICAL"}}
+        let output = br#"{"ecosystem":"alpine","finding":{"VulnerabilityID":"CVE-fixture","PkgName":"affected","InstalledVersion":"1","Severity":"CRITICAL","Title":"Example vulnerability"}}
+{"ecosystem":"alpine","finding":{"VulnerabilityID":"CVE-fixture","PkgName":"affected","InstalledVersion":"1","Severity":"CRITICAL","Title":"Example vulnerability"}}
 {"ecosystem":"alpine","finding":{"VulnerabilityID":"CVE-other","PkgName":"high-only","InstalledVersion":"4","Severity":"HIGH"}}
 {"ecosystem":"alpine","finding":{"VulnerabilityID":"CVE-medium","PkgName":"medium-only","InstalledVersion":"4","Severity":"MEDIUM"}}
 "#;
@@ -113,7 +113,12 @@ mod tests {
         assert_eq!(targets.len(), 2);
         assert_eq!(targets[0].key, "alpine:affected");
         assert_eq!(targets[0].findings.len(), 1);
+        assert_eq!(
+            targets[0].findings[0].title.as_deref(),
+            Some("Example vulnerability")
+        );
         assert_eq!(targets[1].key, "alpine:high-only");
+        assert_eq!(targets[1].findings[0].title, None);
         assert_eq!(
             targets[1].findings[0].severity,
             nodeye_monitoring::vulnerabilities::Severity::High

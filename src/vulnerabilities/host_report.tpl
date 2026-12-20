@@ -5,6 +5,7 @@
       "PkgName" $finding.PkgName
       "InstalledVersion" $finding.InstalledVersion
       "FixedVersion" $finding.FixedVersion
+      "Title" $finding.Title
       "Severity" $finding.Severity)) -}}
     {{- "\n" -}}
   {{- end -}}

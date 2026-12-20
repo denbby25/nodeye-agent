@@ -354,6 +354,7 @@ mod tests {
                         package: large_field.clone(),
                         installed: large_field.clone(),
                         fixed: large_field.clone(),
+                        title: Some(large_field.clone()),
                     },
                 })
                 .unwrap();
