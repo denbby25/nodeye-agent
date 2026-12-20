@@ -56,7 +56,7 @@ pub(crate) async fn launch(
     repository: &Repository,
     (database, socket): (&Path, &Path),
     (owner, id): (&str, Uuid),
-    (target, current, automatic): (&str, ContainerInspectResponse, bool),
+    (request, current): (&ExecuteContainerOperation, ContainerInspectResponse),
     reporter: &mut Reporter<'_>,
     expires: Instant,
 ) -> OperationResult {
@@ -130,14 +130,13 @@ pub(crate) async fn launch(
             return failed("Docker could not start the replacement worker.");
         }
     }
-    // The worker opens Docker while the original agent checks and pulls the image.
+    // The worker opens Docker while the original agent prepares the image.
     // It cannot touch the target until the prepared plan is committed to the journal.
     let plan = match prepare(
         client,
-        target,
+        request,
         current,
-        automatic,
-        owner == target,
+        owner == request.expected_docker_id.as_str(),
         reporter,
         expires,
     )
@@ -350,7 +349,10 @@ pub(super) async fn run(job: Job, socket: &str) -> ExitCode {
     };
     let target = &request.expected_docker_id;
     if request.operation_id != id
-        || request.action() != ContainerAction::PullAndRecreateRunning
+        || !matches!(
+            request.action(),
+            ContainerAction::PullAndRecreateRunning | ContainerAction::RecreateLocal
+        )
         || !exact_docker_id(target)
     {
         return ExitCode::FAILURE;

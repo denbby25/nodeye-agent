@@ -13,7 +13,10 @@ use bollard::{
         CreateContainerOptionsBuilder, RemoveContainerOptionsBuilder, RenameContainerOptionsBuilder,
     },
 };
-use nodeye_agent::protocol::{DockerErrorCode, OperationOutcome, OperationPhase, OperationResult};
+use nodeye_agent::protocol::{
+    ContainerAction, DockerErrorCode, ExecuteContainerOperation, OperationOutcome, OperationPhase,
+    OperationResult,
+};
 use tokio::time::{self, Instant};
 use uuid::Uuid;
 
@@ -37,13 +40,15 @@ pub(crate) struct Replacement {
 
 pub(crate) async fn prepare(
     client: &Docker,
-    target: &str,
+    request: &ExecuteContainerOperation,
     current: ContainerInspectResponse,
-    automatic: bool,
     self_update: bool,
     reporter: &mut Reporter<'_>,
     expires: Instant,
 ) -> Result<Option<Replacement>, Box<OperationResult>> {
+    let target = request.expected_docker_id.as_str();
+    let automatic = request.automatic;
+    let pull = request.action() == ContainerAction::PullAndRecreateRunning;
     let name = container_name(&current).ok_or_else(unsupported)?;
     let body = replacement_config(&current).ok_or_else(unsupported)?;
     let image = body
@@ -61,20 +66,27 @@ pub(crate) async fn prepare(
     } else {
         format!("{image}:latest")
     };
-    // Reserve time for the detached worker and rollback before starting the pull.
-    let pull_by = cutoff(expires, RECOVERY_BUDGET + Duration::from_secs(20))
+    // Reserve time for the detached worker and rollback before preparing the image.
+    let prepare_by = cutoff(expires, RECOVERY_BUDGET + Duration::from_secs(20))
         .ok_or_else(timed_out_before_replacement)?;
-    reporter.step(OperationPhase::Pulling, "Pulling the configured image");
-    match time::timeout_at(pull_by, pull_image(client, &reference, reporter)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(message)) => return Err(failed(&message).into()),
-        Err(_) => return Err(timed_out_before_replacement().into()),
+    if pull {
+        reporter.step(OperationPhase::Pulling, "Pulling the configured image");
+        match time::timeout_at(prepare_by, pull_image(client, &reference, reporter)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(message)) => return Err(failed(&message).into()),
+            Err(_) => return Err(timed_out_before_replacement().into()),
+        }
+    } else {
+        reporter.step(
+            OperationPhase::CheckingTarget,
+            "Checking the locally cached image",
+        );
     }
-    let latest = time::timeout_at(pull_by, client.inspect_container(target, None))
+    let latest = time::timeout_at(prepare_by, client.inspect_container(target, None))
         .await
         .map_err(|_| timed_out_before_replacement())?
         .map_err(|_| {
-            failed("Docker could not verify the original container after pulling the image.")
+            failed("Docker could not verify the original container while preparing the image.")
         })?;
     if latest.id.as_deref() != Some(target)
         || latest.name != current.name
@@ -84,12 +96,18 @@ pub(crate) async fn prepare(
         return Err(target_changed().into());
     }
     let running = stable_running(&latest).ok_or_else(unsupported)?;
-    let pulled_image = time::timeout_at(pull_by, client.inspect_image(&reference))
+    let pulled_image = time::timeout_at(prepare_by, client.inspect_image(&reference))
         .await
         .map_err(|_| timed_out_before_replacement())?
         .ok()
         .and_then(|image| image.id)
-        .ok_or_else(|| failed("Docker could not verify the pulled image."))?;
+        .ok_or_else(|| {
+            failed(if pull {
+                "Docker could not verify the pulled image."
+            } else {
+                "The configured image is unavailable locally. Enable Re-pull image to download it."
+            })
+        })?;
     if automatic && latest.image.as_ref() == Some(&pulled_image) {
         return Ok(None);
     }
@@ -531,7 +549,6 @@ mod tests {
         response::IntoResponse,
     };
     use bollard::API_DEFAULT_VERSION;
-    use nodeye_agent::protocol::{ContainerAction, ExecuteContainerOperation};
     use prost::Message;
     use serde_json::json;
     use tokio::{net::UnixListener, sync::Mutex};
@@ -722,6 +739,71 @@ mod tests {
 
         second.mounts.as_mut().unwrap()[0].rw = Some(true);
         assert!(replacement_config(&first) != replacement_config(&second));
+    }
+
+    #[tokio::test]
+    async fn cached_recreation_prepares_without_pulling_and_requires_a_local_image() {
+        let current = json!({
+            "Id": ORIGINAL,
+            "Name": "/private-service",
+            "Image": "sha256:original",
+            "Config": {"Image": "registry.example/private:latest"},
+            "HostConfig": {},
+            "State": {"Running": true}
+        });
+        for available in [true, false] {
+            let directory = tempfile::tempdir_in("/tmp").unwrap();
+            let socket = directory.path().join("docker.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let client =
+                Docker::connect_with_unix(socket.to_str().unwrap(), 30, API_DEFAULT_VERSION)
+                    .unwrap();
+            let response = current.clone();
+            let router = Router::new().fallback(move |method: Method, uri: Uri| {
+                let response = response.clone();
+                async move {
+                    assert_eq!(method, Method::GET);
+                    if uri.path().contains("/containers/") {
+                        (StatusCode::OK, axum::Json(response))
+                    } else if available && uri.path().contains("/images/") {
+                        (StatusCode::OK, axum::Json(json!({"Id": "sha256:cached"})))
+                    } else {
+                        (
+                            StatusCode::NOT_FOUND,
+                            axum::Json(json!({"message": "image missing"})),
+                        )
+                    }
+                }
+            });
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let (sender, _receiver) = tokio::sync::mpsc::channel(8);
+            let mut reporter = Reporter::new("cached", &sender);
+            let request = ExecuteContainerOperation {
+                expected_docker_id: ORIGINAL.into(),
+                action: ContainerAction::RecreateLocal.into(),
+                ..Default::default()
+            };
+            let result = prepare(
+                &client,
+                &request,
+                serde_json::from_value(current.clone()).unwrap(),
+                false,
+                &mut reporter,
+                Instant::now() + Duration::from_secs(90),
+            )
+            .await;
+            if available {
+                let plan = result.unwrap().unwrap();
+                assert_eq!(plan.pulled_image, "sha256:cached");
+                assert_eq!(plan.reference, "registry.example/private:latest");
+            } else {
+                let Err(outcome) = result else {
+                    panic!("missing local image should fail");
+                };
+                assert_eq!(outcome.outcome(), OperationOutcome::Failed);
+            }
+            server.abort();
+        }
     }
 
     #[tokio::test]

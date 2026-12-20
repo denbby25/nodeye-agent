@@ -101,6 +101,7 @@ pub async fn run(
         Capability::ContainerLogs,
         Capability::ContainerLifecycle,
         Capability::ContainerRecreate,
+        Capability::ContainerRecreateLocal,
         Capability::ContainerRemove,
         Capability::MetricHistory,
         Capability::MetricHistorySeries,

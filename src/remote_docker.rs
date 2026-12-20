@@ -375,7 +375,10 @@ impl RemoteDocker {
         reporter.replay(&self.repository).await;
         if let (Ok(request), Ok(client)) =
             (ExecuteContainerOperation::decode(request), self.client())
-            && request.action() == ContainerAction::PullAndRecreateRunning
+            && matches!(
+                request.action(),
+                ContainerAction::PullAndRecreateRunning | ContainerAction::RecreateLocal
+            )
             && let Some(deadline) = request
                 .deadline
                 .and_then(|stamp| SystemTime::try_from(stamp).ok())
@@ -453,6 +456,7 @@ impl RemoteDocker {
                 | ContainerAction::Stop
                 | ContainerAction::Restart
                 | ContainerAction::PullAndRecreateRunning
+                | ContainerAction::RecreateLocal
                 | ContainerAction::Remove
                 | ContainerAction::PullImage
         ) {
@@ -460,6 +464,13 @@ impl RemoteDocker {
                 OperationOutcome::Rejected,
                 DockerErrorCode::NotSupported,
                 "This Docker action is unavailable.",
+            );
+        }
+        if request.automatic && action == ContainerAction::RecreateLocal {
+            return result(
+                OperationOutcome::Rejected,
+                DockerErrorCode::PolicyDenied,
+                "Automatic updates require pulling the image.",
             );
         }
         let target = &request.expected_docker_id;
@@ -490,7 +501,10 @@ impl RemoteDocker {
                 "Docker is unavailable.",
             );
         };
-        let recreate = action == ContainerAction::PullAndRecreateRunning;
+        let recreate = matches!(
+            action,
+            ContainerAction::PullAndRecreateRunning | ContainerAction::RecreateLocal
+        );
         let budget = if recreate || action == ContainerAction::PullImage {
             285
         } else {
@@ -581,27 +595,20 @@ impl RemoteDocker {
                     &self.repository,
                     (&self.database_path, Path::new(&self.socket)),
                     (owner, id),
-                    (target, current, request.automatic),
+                    (request, current),
                     reporter,
                     expires,
                 )
                 .await;
             }
-            let plan = match recreate::prepare(
-                &client,
-                target,
-                current,
-                request.automatic,
-                self_update,
-                reporter,
-                expires,
-            )
-            .await
-            {
-                Ok(Some(plan)) => plan,
-                Ok(None) => return success(),
-                Err(outcome) => return *outcome,
-            };
+            let plan =
+                match recreate::prepare(&client, request, current, self_update, reporter, expires)
+                    .await
+                {
+                    Ok(Some(plan)) => plan,
+                    Ok(None) => return success(),
+                    Err(outcome) => return *outcome,
+                };
             // A native agent is already independent of the Docker containers it manages.
             return recreate::replace(
                 &client,
@@ -953,10 +960,11 @@ pub(crate) async fn pull_image(
     let options = CreateImageOptionsBuilder::new()
         .from_image(reference)
         .build();
-    let mut stream = client.create_image(Some(options), None, None);
+    let credentials = crate::registry_auth::credentials(reference).await?;
+    let mut stream = client.create_image(Some(options), None, credentials);
     let mut output = PullOutput::default();
     while let Some(item) = stream.next().await {
-        let info = item.map_err(|_| "Docker could not pull the image.".to_owned())?;
+        let info = item.map_err(pull_failure)?;
         if let Some(message) = pull_error(&info) {
             return Err(message);
         }
@@ -1012,8 +1020,43 @@ fn pull_line(info: &CreateImageInfo) -> Option<String> {
     })
 }
 
+fn pull_failure(error: DockerClientError) -> String {
+    let (status, message) = match &error {
+        DockerClientError::DockerResponseServerError {
+            status_code,
+            message,
+        } => (*status_code, message.as_str()),
+        DockerClientError::DockerStreamError { error } => (0, error.as_str()),
+        _ => (0, ""),
+    };
+    pull_failure_message(status, message).into()
+}
+
+fn pull_failure_message(status: u16, message: &str) -> &'static str {
+    let message = message.to_ascii_lowercase();
+    if matches!(status, 401 | 403)
+        || [
+            "unauthorized",
+            "authentication required",
+            "access denied",
+            "pull access denied",
+            "no basic auth credentials",
+            "forbidden",
+        ]
+        .iter()
+        .any(|marker| message.contains(marker))
+    {
+        "Registry authentication failed. Check the agent's Docker credentials."
+    } else if message.contains("manifest unknown") {
+        "The configured image could not be found in the registry."
+    } else {
+        "Docker could not pull the image."
+    }
+}
+
 fn pull_error(info: &CreateImageInfo) -> Option<String> {
-    info.error_detail.as_ref()?.message.clone()
+    let message = info.error_detail.as_ref()?.message.as_deref()?;
+    Some(pull_failure_message(0, message).into())
 }
 
 #[cfg(test)]
@@ -1056,7 +1099,16 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert_eq!(pull_error(&failed).as_deref(), Some("manifest unknown"));
+        assert_eq!(
+            pull_error(&failed).as_deref(),
+            Some("The configured image could not be found in the registry.")
+        );
+        assert_eq!(
+            pull_failure(DockerClientError::DockerStreamError {
+                error: "unauthorized: secret-value".into()
+            }),
+            "Registry authentication failed. Check the agent's Docker credentials."
+        );
     }
 
     #[test]
