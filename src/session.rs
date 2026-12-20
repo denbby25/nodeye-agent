@@ -95,6 +95,7 @@ pub async fn run(
         Capability::HostProcesses,
         Capability::ActivityHistory,
         Capability::StorageDirectory,
+        Capability::ProgressiveStorage,
         Capability::HostProcessNameSort,
         Capability::HostFilesystems,
         Capability::DockerMetrics,
@@ -335,6 +336,7 @@ async fn drive(
     let processes = Processes::new(host_proc);
     let mut process_reads = tokio::task::JoinSet::new();
     let mut activity = tokio::task::JoinSet::new();
+    let mut active_storage: Option<(String, tokio::task::AbortHandle)> = None;
     let mut latest = telemetry.updated.subscribe();
     let mut heartbeat = time::interval(Duration::from_secs(1));
     heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -475,7 +477,19 @@ async fn drive(
                     }
                     Some(server_frame::Payload::ReadActivityHistory(request)) => {
                         while activity.try_join_next().is_some() {}
-                        if activity.is_empty() {
+                        if let Some(wire::read_activity_history::Query::StorageDirectory(ref query)) = request.query
+                            && query.progressive
+                        {
+                            if active_storage.as_ref().is_none_or(|(_, task)| task.is_finished()) {
+                                let id = request.request_id.clone();
+                                let task = activity.spawn(stream_storage(storage.clone(), id.clone(), query.clone(), sender.clone()));
+                                active_storage = Some((id, task));
+                            } else {
+                                queue(sender, Payload::ActivityHistory(wire::ActivityHistory {
+                                    request_id: request.request_id, result: None,
+                                }))?;
+                            }
+                        } else if activity.is_empty() {
                             let repository = repository.clone();
                             let sender = sender.clone();
                             let storage = storage.clone();
@@ -498,6 +512,13 @@ async fn drive(
                             queue(sender, Payload::ActivityHistory(wire::ActivityHistory {
                                 request_id: request.request_id, result: None,
                             }))?;
+                        }
+                    }
+                    Some(server_frame::Payload::CancelStorageRead(request)) => {
+                        if active_storage.as_ref().is_some_and(|(id, _)| id == &request.request_id)
+                            && let Some((_, task)) = active_storage.take()
+                        {
+                            task.abort();
                         }
                     }
                     Some(server_frame::Payload::ReadMetricHistory(request)) => {
@@ -683,6 +704,47 @@ fn queue(sender: &mpsc::Sender<AgentFrame>, payload: Payload) -> Result<(), Stat
             payload: Some(payload),
         })
         .map_err(|_| Status::resource_exhausted("outbound queue is full"))
+}
+
+async fn stream_storage(
+    storage: Arc<DirectoryReader>,
+    id: String,
+    request: wire::ReadStorageDirectory,
+    sender: mpsc::Sender<AgentFrame>,
+) {
+    let (pages, mut receiver) = mpsc::channel(4);
+    let read = storage.stream(&id, request, pages);
+    tokio::pin!(read);
+    let mut finished = false;
+    let mut heartbeat = time::interval(Duration::from_secs(10));
+    heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    loop {
+        let page = tokio::select! {
+            _ = &mut read, if !finished => {
+                finished = true;
+                continue;
+            }
+            page = receiver.recv() => match page {
+                Some(page) => page,
+                None => return,
+            },
+            _ = heartbeat.tick() => wire::StoragePage::default(),
+        };
+        let done = page.done;
+        let frame = AgentFrame {
+            payload: Some(Payload::ActivityHistory(wire::ActivityHistory {
+                request_id: id.clone(),
+                result: Some(wire::activity_history::Result::StorageDirectory(page)),
+            })),
+        };
+        if !matches!(
+            time::timeout(HISTORY_SEND_TIMEOUT, sender.send(frame)).await,
+            Ok(Ok(()))
+        ) || done
+        {
+            return;
+        }
+    }
 }
 
 #[cfg(test)]

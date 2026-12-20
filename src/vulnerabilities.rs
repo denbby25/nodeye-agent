@@ -342,13 +342,7 @@ impl Scanner {
     async fn host(&self, request: Uuid, deadline: Instant) -> Section {
         let args = self.host_args().await;
         match self
-            .run(
-                Some(request),
-                "host package scan",
-                deadline,
-                args.iter().map(OsString::as_os_str),
-                host_report::read,
-            )
+            .run_host(request, deadline, args, host_report::read)
             .await
         {
             Ok(targets) => {
@@ -480,6 +474,7 @@ impl Scanner {
                     trivy::read_json::<Output>,
                 )
                 .await
+                .map(|output| output.value)
             } else {
                 log::warn!(
                     "Trivy scan {request}: Docker did not supply a valid local image ID for {} containers",
@@ -542,14 +537,51 @@ impl Scanner {
         }
     }
 
-    async fn run<'a, T>(
+    async fn run_host<T>(
+        &self,
+        request: Uuid,
+        deadline: Instant,
+        mut args: Vec<OsString>,
+        read: impl AsyncFn(ChildStdout, Trace<'static>) -> Result<T, &'static str>,
+    ) -> Result<T, &'static str> {
+        const PHASE: &str = "host package scan";
+        let output = self
+            .run(
+                Some(request),
+                PHASE,
+                deadline,
+                args.iter().map(OsString::as_os_str),
+                &read,
+            )
+            .await?;
+        if let Some(distro) = host_report::fallback_distro(&self.root, output.undetected_os).await {
+            log::info!("Trivy scan {request}: retrying host scan with distribution {distro}");
+            // The host root is the last argument from host_args; insert the override before it.
+            let root = args.pop().expect("host scan has a root path");
+            args.extend(["--distro".into(), distro.into(), root]);
+            drop(output);
+            return self
+                .run(
+                    Some(request),
+                    PHASE,
+                    deadline,
+                    args.iter().map(OsString::as_os_str),
+                    read,
+                )
+                .await
+                .map(|output| output.value);
+        }
+        Ok(output.value)
+    }
+
+    async fn run<'a, 'args, T>(
         &self,
         request: Option<Uuid>,
         phase: &'a str,
         deadline: Instant,
-        args: impl IntoIterator<Item = &'a OsStr>,
+        args: impl IntoIterator<Item = &'args OsStr>,
         read: impl AsyncFnOnce(ChildStdout, Trace<'a>) -> Result<T, &'static str>,
-    ) -> Result<T, &'static str> {
+    ) -> Result<trivy::CommandOutput<T>, &'static str> {
         let deadline = deadline.min(Instant::now() + COMMAND_TIMEOUT);
         let trace = Trace { request, phase };
         let mut host = OsString::from("unix://");
