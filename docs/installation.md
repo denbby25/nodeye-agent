@@ -45,6 +45,8 @@ docker compose logs --tail=50 -f agent
 
 Look for `SQLite ready and migrations checked` and then `Connected to server`. Open the enrolled host in the console and confirm that the timestamp and metrics advance. Press Ctrl-C to stop following logs. The detached service continues running.
 
+For private registries, the supplied Compose service mounts `${HOME}/.docker` read-only at `/var/lib/nodeye/docker`. See [registry credential setup](configuration.md#private-container-registries).
+
 For optional [vulnerability monitoring](operation.md#vulnerability-monitoring), the Docker image includes Trivy. For a native installation, make the `trivy` executable available on the agent service’s `PATH`. Checks are off by default.
 
 ## Storage and upgrades

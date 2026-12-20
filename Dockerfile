@@ -23,5 +23,6 @@ COPY LICENSE /usr/share/doc/nodeye-agent/
 COPY docs/licenses/trivy/LICENSE docs/licenses/trivy/NOTICE /usr/share/doc/nodeye-agent/trivy/
 COPY docker/agent.toml /etc/nodeye/agent.toml
 ENV NODEYE_AGENT_CONFIG=/etc/nodeye/agent.toml
+ENV DOCKER_CONFIG=/var/lib/nodeye/docker
 LABEL io.nodeye.agent=true
 ENTRYPOINT ["/usr/local/bin/nodeye-agent"]

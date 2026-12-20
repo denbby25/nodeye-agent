@@ -22,7 +22,7 @@ On native Linux, copy [agent.example.toml](../agent.example.toml) to `agent.toml
 | `poll_timeout_ms` | `NODEYE_AGENT_POLL_TIMEOUT_MS` | Per-cycle collection budget from 1 to 999 ms. Defaults to 850 ms. |
 | `uptime_push_bind` | `NODEYE_AGENT_UPTIME_PUSH_BIND` | Optional agent listen address for private push checks. |
 | `uptime_push_url` | `NODEYE_AGENT_UPTIME_PUSH_URL` | Optional HTTP(S) origin the agent advertises to push senders. Requires a push listener. |
-| — | `DOCKER_CONFIG` | Directory containing Docker registry credentials in `config.json`. Defaults to the agent user’s `$HOME/.docker`. |
+| — | `DOCKER_CONFIG` | Directory containing Docker registry credentials in `config.json`. Defaults to `/var/lib/nodeye/docker` in the agent image and the agent user’s `$HOME/.docker` for native runs. |
 | — | `NODEYE_LOG_LEVEL` | Log level. Defaults to `info`. Use `debug` for connection, chart history, and Docker diagnostics. |
 | — | `TZ` | IANA time zone override for diagnostics. The agent uses UTC until it receives the server time zone. |
 
@@ -36,18 +36,16 @@ For container overrides, add variables under `services.agent.environment` in a l
 
 For a native agent, use `docker login` as the agent user or set `DOCKER_CONFIG` to a directory containing the login configuration. The agent uses the matching registry credentials for pulls and image-update checks. Docker credential helpers work when their executables and credential stores are accessible to the agent process.
 
-For an agent running in Docker, create a dedicated Docker configuration directory on the host and log in with a read-only registry token. Bind-mount the directory read-only and set the matching location in the container:
+For an agent running in Docker, use `docker login` on the monitored host as the user running Docker Compose. Bind-mount that user's Docker configuration directory read-only at the default location in the container:
 
 ```yaml
 services:
   agent:
-    environment:
-      DOCKER_CONFIG: /run/nodeye/docker
     volumes:
-      - /path/to/registry-config:/run/nodeye/docker:ro
+      - "${HOME}/.docker:/var/lib/nodeye/docker:ro"
 ```
 
-Authenticate using `docker --config /path/to/registry-config login registry.example.com`. The configuration must contain usable inline credentials or a credential helper available inside the agent container. Keep the host directory private. Registry credentials stay on the agent host.
+If you authenticate with `sudo docker login`, use `/root/.docker` as the mount source. For a dedicated configuration directory, authenticate using `docker --config /path/to/registry-config login registry.example.com` with a read-only registry token and use that directory as the mount source. The configuration must contain usable inline credentials or a credential helper available inside the agent container. Keep the host directory private. Registry credentials stay on the agent host.
 
 In the container recreation confirmation, disable **Re-pull image** to use the configured image already available on the Docker host. Automatic updates always pull.
 

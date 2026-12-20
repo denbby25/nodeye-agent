@@ -36,6 +36,7 @@ docker run -d --name nodeye-agent --restart unless-stopped --network host \
   -v /proc:/host/proc:ro \
   -v /sys:/host/sys:ro \
   -v nodeye-agent-data:/var/lib/nodeye \
+  -v "${HOME}/.docker:/var/lib/nodeye/docker:ro" \
   ghcr.io/denbby25/nodeye-agent:latest
 
 docker logs -f nodeye-agent
@@ -60,6 +61,7 @@ services:
       - /proc:/host/proc:ro
       - /sys:/host/sys:ro
       - nodeye-agent-data:/var/lib/nodeye
+      - "${HOME}/.docker:/var/lib/nodeye/docker:ro"
 
 volumes:
   nodeye-agent-data:
