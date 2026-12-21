@@ -26,6 +26,7 @@ use crate::config::Config;
 
 mod batched;
 mod host_report;
+mod rootfs;
 mod trivy;
 use trivy::Trace;
 
@@ -484,16 +485,7 @@ impl Scanner {
             };
             match result {
                 Ok(result) => {
-                    let mut findings: Vec<_> = result
-                        .results
-                        .unwrap_or_default()
-                        .into_iter()
-                        .flat_map(|result| result.vulnerabilities.unwrap_or_default())
-                        .map(to_finding)
-                        .filter(is_reportable_finding)
-                        .collect();
-                    findings.sort_unstable();
-                    findings.dedup();
+                    let findings = docker_findings(result);
                     let critical = findings
                         .iter()
                         .filter(|finding| finding.severity == Severity::Critical)
@@ -503,28 +495,43 @@ impl Scanner {
                         findings.len(),
                         containers.len()
                     );
-                    let finding_bytes = serde_json::to_vec(&findings)
-                        .map_or(LEGACY_MAX_REPORT, |encoded| encoded.len());
-                    let needed = finding_bytes.saturating_mul(containers.len());
-                    if used_bytes.saturating_add(needed) > LEGACY_MAX_REPORT / 2 {
+                    if !store_legacy_findings(&mut containers, &mut used_bytes, findings) {
                         log::warn!(
                             "Trivy scan {request}: Docker report size limit reached for image {image} ({} containers)",
                             containers.len()
                         );
-                        for container in &mut containers {
-                            container.error =
-                                Some("Update the Nodeye server to receive these findings.".into());
-                        }
-                    } else {
-                        used_bytes += needed;
-                        for container in &mut containers {
-                            container.findings.clone_from(&findings);
-                        }
                     }
                 }
                 Err(error) => {
+                    log::warn!(
+                        "Trivy scan {request}: image {}: {error}; scanning container filesystems",
+                        clean(&image)
+                    );
                     for container in &mut containers {
-                        container.error = Some(error.to_owned());
+                        let result = self
+                            .run_container(
+                                request,
+                                deadline,
+                                container.container.as_deref().unwrap_or_default(),
+                                &["--format", "json", "--list-all-pkgs=false"],
+                                trivy::read_json::<Output>,
+                            )
+                            .await;
+                        match result {
+                            Ok(output) => {
+                                if !store_legacy_findings(
+                                    std::slice::from_mut(container),
+                                    &mut used_bytes,
+                                    docker_findings(output),
+                                ) {
+                                    log::warn!(
+                                        "Trivy scan {request}: Docker report size limit reached for container {}",
+                                        clean(&container.key)
+                                    );
+                                }
+                            }
+                            Err(error) => container.error = Some(error.to_owned()),
+                        }
                     }
                 }
             }
@@ -611,6 +618,44 @@ impl Scanner {
             .env("TRIVY_SKIP_VERSION_CHECK", "true");
         trivy::execute(&mut command, trace, deadline, read).await
     }
+}
+
+fn docker_findings(output: Output) -> Vec<Finding> {
+    let mut findings: Vec<_> = output
+        .results
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|result| result.vulnerabilities.unwrap_or_default())
+        .map(to_finding)
+        .filter(is_reportable_finding)
+        .collect();
+    findings.sort_unstable();
+    findings.dedup();
+    findings
+}
+
+fn store_legacy_findings(
+    containers: &mut [Target],
+    used_bytes: &mut usize,
+    findings: Vec<Finding>,
+) -> bool {
+    let finding_bytes =
+        serde_json::to_vec(&findings).map_or(LEGACY_MAX_REPORT, |encoded| encoded.len());
+    let needed = finding_bytes.saturating_mul(containers.len());
+    if used_bytes.saturating_add(needed) > LEGACY_MAX_REPORT / 2 {
+        for container in containers {
+            container.error = Some("Update the Nodeye server to receive these findings.".into());
+        }
+        return false;
+    }
+    *used_bytes += needed;
+    if let Some((last, others)) = containers.split_last_mut() {
+        for container in others {
+            container.findings.clone_from(&findings);
+        }
+        last.findings = findings;
+    }
+    true
 }
 
 fn send_progress(

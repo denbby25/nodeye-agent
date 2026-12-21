@@ -1,7 +1,7 @@
 use std::{collections::HashSet, ffi::OsString, io::SeekFrom, time::Duration};
 
 use nodeye_monitoring::vulnerabilities::{
-    BatchFinding, BatchTarget, CHUNK_BYTES, ReportBatch, ReportSource, ReportStatus,
+    BatchFinding, BatchTarget, CHUNK_BYTES, ReportBatch, ReportSource, ReportStatus, Target,
 };
 use serde::Serialize;
 use tokio::{
@@ -23,6 +23,7 @@ const JAVA_ERROR: &str = "Trivy could not refresh its Java database.";
 #[derive(Debug)]
 enum StreamError {
     Trivy(&'static str),
+    Report(&'static str),
     Delivery,
 }
 
@@ -102,6 +103,24 @@ impl Writer<'_> {
         Ok(())
     }
 
+    async fn docker_target(
+        &mut self,
+        target: Target,
+        group_key: &str,
+        error: Option<&str>,
+    ) -> Result<(), StreamError> {
+        self.target(BatchTarget {
+            source: ReportSource::Docker,
+            group_key: clean(group_key),
+            key: clean(&target.key),
+            name: clean(&target.name),
+            version: target.version,
+            container: target.container.map(|id| clean(&id)),
+            error: error.map(str::to_owned),
+        })
+        .await
+    }
+
     async fn finding(&mut self, finding: BatchFinding) -> Result<(), StreamError> {
         if let Some(batch) = self.findings.push(finding)? {
             self.send(batch, false).await?;
@@ -174,7 +193,9 @@ impl Scanner {
                 .await
             {
                 Ok(()) => None,
-                Err(StreamError::Trivy(error)) => Some(error.to_owned()),
+                Err(StreamError::Trivy(error) | StreamError::Report(error)) => {
+                    Some(error.to_owned())
+                }
                 Err(StreamError::Delivery) => return Err(StreamError::Delivery),
             }
         } else {
@@ -206,21 +227,26 @@ impl Scanner {
                     send_progress(sender, request, Phase::DockerImages, current, count);
                     let error = match self.stream_image(&mut writer, deadline, &image).await {
                         Ok(()) => None,
-                        Err(StreamError::Trivy(error)) => Some(error),
+                        Err(StreamError::Trivy(error)) => {
+                            log::warn!(
+                                "Trivy scan {request}: image {}: {error}; scanning container filesystems",
+                                clean(&image)
+                            );
+                            for target in containers {
+                                // A replacement scan must deliver a single group to the server.
+                                if container.is_empty()
+                                    || target.container.as_deref() == Some(container)
+                                {
+                                    self.stream_container(&mut writer, deadline, target).await?;
+                                }
+                            }
+                            continue;
+                        }
+                        Err(StreamError::Report(error)) => Some(error),
                         Err(StreamError::Delivery) => return Err(StreamError::Delivery),
                     };
                     for container in containers {
-                        writer
-                            .target(BatchTarget {
-                                source: ReportSource::Docker,
-                                group_key: clean(&image),
-                                key: clean(&container.key),
-                                name: clean(&container.name),
-                                version: container.version,
-                                container: container.container.map(|id| clean(&id)),
-                                error: error.map(str::to_owned),
-                            })
-                            .await?;
+                        writer.docker_target(container, &image, error).await?;
                     }
                 }
                 None
@@ -284,7 +310,7 @@ impl Scanner {
     ) -> Result<(), StreamError> {
         // Only read a successful subprocess's output into the report. The scratch file
         // releases its disk space on completion or cancellation.
-        let mut output = if image.is_none() {
+        let output = if image.is_none() {
             self.run_host(writer.request, deadline, args, spool_output)
                 .await
         } else {
@@ -299,49 +325,87 @@ impl Scanner {
             .map(|output| output.value)
         }
         .map_err(StreamError::Trivy)?;
-        let trace = Trace {
-            request: Some(writer.request),
-            phase,
-        };
-        let mut output = BufReader::new(&mut output);
-        let mut line = Vec::new();
-        let mut reported_packages = HashSet::new();
-        while let Some((record, _)) =
-            host_report::next_record(&mut output, &mut line, u64::MAX, trace)
-                .await
-                .map_err(|error| {
-                    log::warn!("{trace}: {error}");
-                    StreamError::Trivy("Could not read a record in the Trivy report.")
-                })?
-        {
-            let finding = to_finding(record.finding);
-            if !is_reportable_finding(&finding) {
-                continue;
-            }
-            let (source, group_key) = if let Some(image) = image {
-                (ReportSource::Docker, image.to_owned())
-            } else {
-                let target = host_target(
-                    &record.ecosystem,
-                    &finding.package,
-                    finding.installed.clone(),
-                );
-                let group_key = target.group_key.clone();
-                if reported_packages.insert(group_key.clone()) {
-                    writer.target(target).await?;
-                }
-                (ReportSource::Host, group_key)
-            };
-            writer
-                .finding(BatchFinding {
-                    source,
-                    group_key,
-                    finding,
-                })
-                .await?;
-        }
-        Ok(())
+        stream_output(writer, phase, output, image).await
     }
+
+    async fn stream_container(
+        &self,
+        writer: &mut Writer<'_>,
+        deadline: tokio::time::Instant,
+        container: Target,
+    ) -> Result<(), StreamError> {
+        let id = container.container.as_deref().unwrap_or_default();
+        // Two containers using the same image can have different writable layers.
+        let group_key = format!("container:{id}");
+        let phase = format!("Docker container filesystem {id}");
+        let error = match self
+            .run_container(
+                writer.request,
+                deadline,
+                id,
+                &["--format", "template", "--template", host_report::TEMPLATE],
+                spool_output,
+            )
+            .await
+        {
+            Ok(output) => match stream_output(writer, &phase, output, Some(&group_key)).await {
+                Ok(()) => None,
+                Err(StreamError::Trivy(error) | StreamError::Report(error)) => Some(error),
+                Err(StreamError::Delivery) => return Err(StreamError::Delivery),
+            },
+            Err(error) => Some(error),
+        };
+        writer.docker_target(container, &group_key, error).await
+    }
+}
+
+async fn stream_output(
+    writer: &mut Writer<'_>,
+    phase: &str,
+    mut output: File,
+    group_key: Option<&str>,
+) -> Result<(), StreamError> {
+    let trace = Trace {
+        request: Some(writer.request),
+        phase,
+    };
+    let mut output = BufReader::new(&mut output);
+    let mut line = Vec::new();
+    let mut reported_packages = HashSet::new();
+    while let Some((record, _)) = host_report::next_record(&mut output, &mut line, u64::MAX, trace)
+        .await
+        .map_err(|error| {
+            log::warn!("{trace}: {error}");
+            StreamError::Report("Could not read a record in the Trivy report.")
+        })?
+    {
+        let finding = to_finding(record.finding);
+        if !is_reportable_finding(&finding) {
+            continue;
+        }
+        let (source, group_key) = if let Some(group_key) = group_key {
+            (ReportSource::Docker, group_key.to_owned())
+        } else {
+            let target = host_target(
+                &record.ecosystem,
+                &finding.package,
+                finding.installed.clone(),
+            );
+            let group_key = target.group_key.clone();
+            if reported_packages.insert(group_key.clone()) {
+                writer.target(target).await?;
+            }
+            (ReportSource::Host, group_key)
+        };
+        writer
+            .finding(BatchFinding {
+                source,
+                group_key,
+                finding,
+            })
+            .await?;
+    }
+    Ok(())
 }
 
 async fn spool_output(mut stdout: ChildStdout, _: Trace<'_>) -> Result<File, &'static str> {
@@ -376,6 +440,7 @@ fn host_target(ecosystem: &str, name: &str, version: String) -> BatchTarget {
 mod tests {
     use super::*;
     use nodeye_monitoring::vulnerabilities::{Finding, Severity};
+    use tokio::io::AsyncWriteExt;
 
     #[test]
     fn batches_respect_frame_size_and_keep_all_findings() {
@@ -414,6 +479,72 @@ mod tests {
             (0..350)
                 .map(|index| format!("CVE-{index}"))
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn filesystem_findings_belong_only_to_the_scanned_container() {
+        let (sender, mut receiver) = mpsc::channel(8);
+        let mut writer = Writer {
+            request: Uuid::new_v4(),
+            sender: &sender,
+            targets: BatchBuffer::new(br#"{"kind":"targets","data":["#),
+            findings: BatchBuffer::new(br#"{"kind":"findings","data":["#),
+        };
+        for (id, vulnerability) in [("first", "CVE-first"), ("second", "CVE-second")] {
+            let group = format!("container:{id}");
+            let mut output = File::from_std(tempfile::tempfile().unwrap());
+            let line = serde_json::json!({"ecosystem":"alpine", "finding": {
+                "VulnerabilityID": vulnerability, "PkgName": "pkg", "InstalledVersion": "1", "Severity": "HIGH"
+            }});
+            output
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .unwrap();
+            output.rewind().await.unwrap();
+            stream_output(&mut writer, "container filesystem", output, Some(&group))
+                .await
+                .unwrap();
+            writer
+                .docker_target(
+                    Target {
+                        key: id.into(),
+                        name: id.into(),
+                        version: "same-image".into(),
+                        container: Some(id.into()),
+                        error: None,
+                        findings: Vec::new(),
+                    },
+                    &group,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        writer.finish(ReportStatus::default()).await.unwrap();
+        let mut groups = Vec::new();
+        let mut findings = Vec::new();
+        while let Ok(frame) = receiver.try_recv() {
+            let Some(Payload::VulnerabilityChunk(chunk)) = frame.payload else {
+                continue;
+            };
+            match serde_json::from_slice::<ReportBatch>(&chunk.data).unwrap() {
+                ReportBatch::Targets(rows) => {
+                    groups.extend(rows.into_iter().map(|row| row.group_key))
+                }
+                ReportBatch::Findings(rows) => {
+                    findings.extend(rows.into_iter().map(|row| (row.group_key, row.finding.id)))
+                }
+                ReportBatch::Complete(_) => break,
+            }
+        }
+        assert_eq!(groups, vec!["container:first", "container:second"]);
+        assert_eq!(
+            findings,
+            vec![
+                ("container:first".into(), "CVE-first".into()),
+                ("container:second".into(), "CVE-second".into())
+            ]
         );
     }
 }
