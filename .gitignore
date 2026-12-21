@@ -47,6 +47,7 @@
 !/src/vulnerabilities/batched.rs
 !/src/vulnerabilities/host_report.rs
 !/src/vulnerabilities/host_report.tpl
+!/src/vulnerabilities/rootfs.rs
 !/src/vulnerabilities/trivy.rs
 !/src/session/*.rs
 !/src/uptime/*.rs
