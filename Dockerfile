@@ -25,5 +25,8 @@ COPY docs/licenses/trivy/LICENSE docs/licenses/trivy/NOTICE /usr/share/doc/nodey
 COPY docker/agent.toml /etc/nodeye/agent.toml
 ENV NODEYE_AGENT_CONFIG=/etc/nodeye/agent.toml
 ENV DOCKER_CONFIG=/var/lib/nodeye/docker
+ENV NODEYE_AGENT_HEALTH_SOCKET=/run/nodeye-agent-health.sock
 LABEL io.nodeye.agent=true
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD ["/usr/local/bin/nodeye-agent", "--healthcheck"]
 ENTRYPOINT ["/usr/local/bin/nodeye-agent"]

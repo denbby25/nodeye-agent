@@ -7,6 +7,7 @@ mod docker_identity;
 mod docker_resources;
 mod events;
 mod gpu;
+mod health;
 mod host;
 mod image_updates;
 mod logging;
@@ -34,6 +35,9 @@ use crate::{
 };
 
 fn main() -> ExitCode {
+    if env::args().nth(1).as_deref() == Some("--healthcheck") {
+        return health::check();
+    }
     if env::args().nth(1).as_deref() == Some(recreate::WORKER_COMMAND) {
         let _ = logging::init(Tz::UTC);
         return recreate::worker_main(env::args_os().nth(2));

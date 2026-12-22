@@ -11,7 +11,10 @@ use std::{
     error::Error,
     fmt, io,
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -41,6 +44,7 @@ const HISTORY_READ_BUCKETS: i64 = 16;
 const STORAGE_BATCH_INTERVAL: Duration = Duration::from_millis(25);
 
 struct Services<'a> {
+    connected: Arc<AtomicBool>,
     remote: Arc<RemoteDocker>,
     uptime: Arc<Uptime>,
     host_proc: &'a Path,
@@ -76,6 +80,7 @@ pub async fn run(
     ));
     let uptime_push_url = uptime.listen(config).await;
     let services = Services {
+        connected: Arc::default(),
         remote,
         uptime,
         host_proc: &config.host_proc,
@@ -84,12 +89,13 @@ pub async fn run(
             .await
             .map(Arc::new),
     };
-    // Keep the database worker alive across connection retries. Dropping this
+    // Keep the background workers alive across connection retries. Dropping this
     // join set on agent shutdown also stops any in-flight Trivy subprocess.
-    let mut refresh_worker = tokio::task::JoinSet::new();
+    let mut workers = tokio::task::JoinSet::new();
+    workers.spawn(crate::health::serve(services.connected.clone()));
     if let Some(scanner) = &services.scanner {
         let scanner = scanner.clone();
-        refresh_worker.spawn(async move { scanner.maintain_databases().await });
+        workers.spawn(async move { scanner.maintain_databases().await });
     }
     let mut capabilities = vec![
         Capability::HostMetrics,
@@ -313,6 +319,7 @@ async fn connect(
         services,
     )
     .await;
+    services.connected.store(false, Ordering::Relaxed);
     services.remote.close_all_logs();
     result.map_err(|status| SessionFailure {
         stage: "session stream",
@@ -331,6 +338,7 @@ async fn drive(
     services: &Services<'_>,
 ) -> Result<(), Status> {
     let Services {
+        connected,
         remote,
         uptime,
         host_proc,
@@ -379,6 +387,7 @@ async fn drive(
                         }
                         if !requested {
                             log::info!("Connected to server");
+                            connected.store(true, Ordering::Relaxed);
                             requested = true;
                         }
                     }
