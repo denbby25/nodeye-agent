@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
     },
     time::Duration,
 };
@@ -32,6 +32,8 @@ pub(crate) struct Events {
     days: u32,
     collecting: Arc<AtomicBool>,
     files: Arc<AtomicBool>,
+    revision: Arc<AtomicI64>,
+    ssh: Arc<review::SshCache>,
     pending: watch::Receiver<Option<LoginNotice>>,
     ack: mpsc::Sender<String>,
 }
@@ -74,6 +76,8 @@ impl Events {
             days: config.event_retention_days,
             collecting: Arc::default(),
             files: Arc::default(),
+            revision: Arc::new(AtomicI64::new(now())),
+            ssh: Arc::default(),
             pending,
             ack,
         };
@@ -83,6 +87,15 @@ impl Events {
         });
         log::info!("Started server event collection");
         Ok(events)
+    }
+
+    fn collecting(&self) -> bool {
+        self.collecting.load(Ordering::Relaxed) || self.files.load(Ordering::Relaxed)
+    }
+
+    // Include source availability so restarting a quiet log source refreshes the page.
+    pub fn revision(&self) -> i64 {
+        (self.revision.load(Ordering::Relaxed) << 1) | i64::from(self.collecting())
     }
 
     pub fn pending(&self) -> Option<LoginNotice> {
@@ -150,16 +163,21 @@ impl Events {
 
     async fn prune(&self) -> Result<(), sqlx::Error> {
         let cutoff = self.cutoff();
-        while sqlx::query(
-            "DELETE FROM event WHERE id IN (SELECT id FROM event WHERE observed<? LIMIT 1000)",
-        )
-        .bind(cutoff)
-        .execute(&self.db)
-        .await?
-        .rows_affected()
-            == 1000
-        {}
-        Ok(())
+        loop {
+            let deleted = sqlx::query(
+                "DELETE FROM event WHERE id IN (SELECT id FROM event WHERE observed<? LIMIT 1000)",
+            )
+            .bind(cutoff)
+            .execute(&self.db)
+            .await?
+            .rows_affected();
+            if deleted > 0 {
+                self.revision.fetch_add(1, Ordering::Relaxed);
+            }
+            if deleted < 1000 {
+                return Ok(());
+            }
+        }
     }
 
     async fn position(&self, source: &str) -> Result<Option<String>, sqlx::Error> {
@@ -178,6 +196,7 @@ impl Events {
     ) -> Result<(), sqlx::Error> {
         let mut tx = self.db.begin().await?;
         let cutoff = self.cutoff();
+        let mut changed = false;
         for entry in entries {
             let e = entry.row;
             if e.observed_at_millis < cutoff {
@@ -188,7 +207,7 @@ impl Events {
                 .user
                 .as_ref()
                 .map(|_| uuid::Uuid::new_v4().to_string());
-            sqlx::query(
+            let result = sqlx::query(
                 "INSERT INTO event(observed,category,level,service,message,ip,bucket,
                                   fingerprint,source,login_user,pending)
                 SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11 WHERE NOT EXISTS (
@@ -210,13 +229,18 @@ impl Events {
             .bind(notice)
             .execute(&mut *tx)
             .await?;
+            changed |= result.rows_affected() > 0;
         }
         sqlx::query("INSERT OR REPLACE INTO position VALUES(?,?)")
             .bind(source)
             .bind(cursor)
             .execute(&mut *tx)
             .await?;
-        tx.commit().await
+        tx.commit().await?;
+        if changed {
+            self.revision.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     pub async fn read(&self, q: ReadServerEvents) -> Result<ServerEvents, sqlx::Error> {
@@ -270,18 +294,16 @@ impl Events {
              (SELECT ip FROM event WHERE category='successful_login' AND observed>=?1 ORDER BY observed DESC,id DESC LIMIT 1)",
         )
             .bind(cutoff).fetch_one(&self.db).await?;
-        let mut page = ServerEvents {
+        let page = ServerEvents {
             rows,
             more,
             failed_logins,
             blocked_ips,
             last_login_ip: last_login_ip.unwrap_or_default(),
             retention_days: self.days,
-            collecting: self.collecting.load(Ordering::Relaxed)
-                || self.files.load(Ordering::Relaxed),
-            ..Default::default()
+            collecting: self.collecting(),
+            ..self.ssh.settings(&self.root).await
         };
-        review::ssh(&self.root, &mut page).await;
         Ok(page)
     }
 }
