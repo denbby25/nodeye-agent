@@ -13,6 +13,8 @@ monitor_host_network = true
 # storage_paths = ["/", "/mnt/data"]
 database_path = "nodeye-agent.sqlite3"
 retention_days = 30
+# Separate <database_path>.<enrollment>.events.sqlite3 history (NODEYE_AGENT_EVENT_RETENTION_DAYS)
+event_retention_days = 30
 docker_concurrency = 16
 poll_timeout_ms = 850
 # Enable only when running Push monitors on this agent.

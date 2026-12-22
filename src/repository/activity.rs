@@ -190,6 +190,13 @@ impl Repository {
                         .collect(),
                 })))
             }
+            Some(Query::ServerEvents(query)) => match &self.events {
+                Some(events) => events
+                    .read(query)
+                    .await
+                    .map(|page| Some(Reply::ServerEvents(page))),
+                None => Ok(None),
+            },
             Some(Query::DockerEvents(_)) => {
                 let rows = sqlx::query_as::<_, (i64, String, String, String, String)>(
                     "SELECT observed_at_nanos / 1000000, resource_type, action, resource_id, name

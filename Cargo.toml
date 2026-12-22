@@ -51,7 +51,7 @@ tokio-stream = "0.1"
 tiberius = { version = "0.13", default-features = false, features = ["tds73", "rustls-webpki-roots"] }
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
-tokio-util = { version = "0.7", features = ["compat", "io-util"] }
+tokio-util = { version = "0.7", features = ["compat", "io-util", "codec"] }
 toml = "0.9"
 tonic = { version = "0.14", features = ["tls-ring", "tls-webpki-roots"] }
 url = "2"

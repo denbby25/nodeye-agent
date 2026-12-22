@@ -1,0 +1,287 @@
+mod collect;
+mod parse;
+mod review;
+
+use crate::config::Config;
+use nodeye_agent::protocol::{LoginNotice, ReadServerEvents, ServerEvent, ServerEvents};
+use nodeye_monitoring::activity::SERVER_EVENT_LIMIT;
+use sqlx::{
+    SqlitePool,
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::{mpsc, watch};
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
+fn now() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+#[derive(Clone)]
+pub(crate) struct Events {
+    db: SqlitePool,
+    root: PathBuf,
+    zone: chrono_tz::Tz,
+    days: u32,
+    collecting: Arc<AtomicBool>,
+    files: Arc<AtomicBool>,
+    pending: watch::Receiver<Option<LoginNotice>>,
+    ack: mpsc::Sender<String>,
+}
+
+async fn open(path: &Path) -> Result<SqlitePool, Error> {
+    // Logs can include account names and addresses. SQLite inherits the
+    // permissions of this file for its WAL and shared memory files.
+    tokio::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .await?;
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .busy_timeout(Duration::from_secs(2));
+    let db = SqlitePoolOptions::new()
+        .max_connections(3)
+        .connect_with(options)
+        .await?;
+    sqlx::migrate!("./event-migrations").run(&db).await?;
+    Ok(db)
+}
+
+impl Events {
+    pub async fn start(config: &Config, enrollment: &str) -> Result<Self, Error> {
+        let mut path = config.database_path.as_os_str().to_owned();
+        path.push(format!(".{enrollment}.events.sqlite3"));
+        let db = open(Path::new(&path)).await?;
+        let (sender, pending) = watch::channel(None);
+        let (ack, receiver) = mpsc::channel(4);
+        let root = config.host_root.clone().unwrap_or_else(|| "/".into());
+        let events = Self {
+            db,
+            zone: collect::host_zone(&root).await,
+            root,
+            days: config.event_retention_days,
+            collecting: Arc::default(),
+            files: Arc::default(),
+            pending,
+            ack,
+        };
+        let worker = events.clone();
+        tokio::spawn(async move {
+            tokio::join!(worker.collect(), worker.run(sender, receiver));
+        });
+        log::info!("Started server event collection");
+        Ok(events)
+    }
+
+    pub fn pending(&self) -> Option<LoginNotice> {
+        self.pending.borrow().clone()
+    }
+    pub fn acknowledge(&self, id: String) {
+        if self.pending.borrow().as_ref().is_some_and(|n| n.id == id) {
+            let _ = self.ack.try_send(id);
+        }
+    }
+
+    fn cutoff(&self) -> i64 {
+        now() - i64::from(self.days) * 86_400_000
+    }
+
+    async fn run(
+        &self,
+        sender: watch::Sender<Option<LoginNotice>>,
+        mut receiver: mpsc::Receiver<String>,
+    ) {
+        let mut cleanup = tokio::time::interval(Duration::from_secs(3600));
+        let mut notices = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            tokio::select! {
+                _ = cleanup.tick() => {
+                    if let Err(error) = self.prune().await {
+                        log::warn!("Cannot expire server events: {error}");
+                    }
+                }
+                ack = receiver.recv() => {
+                    let Some(id) = ack else { break };
+                    let result = sqlx::query("UPDATE event SET pending=NULL WHERE pending=?")
+                        .bind(id).execute(&self.db).await;
+                    if let Err(error) = result {
+                        log::warn!("Cannot acknowledge login: {error}");
+                    } else {
+                        notices.reset_immediately();
+                    }
+                }
+                _ = notices.tick() => {
+                    match self.next_notice().await {
+                        Ok(row) => { sender.send_replace(row); }
+                        Err(error) => log::warn!("Cannot read pending login: {error}"),
+                    }
+                }
+            }
+        }
+    }
+
+    async fn next_notice(&self) -> Result<Option<LoginNotice>, sqlx::Error> {
+        let row = sqlx::query_as::<_, (String, String, String, i64)>(
+            "SELECT pending,login_user,ip,observed FROM event
+             WHERE pending IS NOT NULL AND observed>=? ORDER BY id LIMIT 1",
+        )
+        .bind(self.cutoff())
+        .fetch_optional(&self.db)
+        .await?;
+        Ok(row.map(|(id, user, ip, observed_at_millis)| LoginNotice {
+            id,
+            user,
+            ip,
+            observed_at_millis,
+        }))
+    }
+
+    async fn prune(&self) -> Result<(), sqlx::Error> {
+        let cutoff = self.cutoff();
+        while sqlx::query(
+            "DELETE FROM event WHERE id IN (SELECT id FROM event WHERE observed<? LIMIT 1000)",
+        )
+        .bind(cutoff)
+        .execute(&self.db)
+        .await?
+        .rows_affected()
+            == 1000
+        {}
+        Ok(())
+    }
+
+    async fn position(&self, source: &str) -> Result<Option<String>, sqlx::Error> {
+        sqlx::query_scalar("SELECT cursor FROM position WHERE source=?")
+            .bind(source)
+            .fetch_optional(&self.db)
+            .await
+    }
+
+    // Commit the position only when all the records preceding it are durable.
+    async fn save(
+        &self,
+        source: &str,
+        cursor: &str,
+        entries: Vec<parse::Entry>,
+    ) -> Result<(), sqlx::Error> {
+        let mut tx = self.db.begin().await?;
+        let cutoff = self.cutoff();
+        for entry in entries {
+            let e = entry.row;
+            if e.observed_at_millis < cutoff {
+                continue;
+            }
+            let bucket = (entry.user.is_none()).then_some(e.observed_at_millis / 60_000);
+            let notice = entry
+                .user
+                .as_ref()
+                .map(|_| uuid::Uuid::new_v4().to_string());
+            sqlx::query(
+                "INSERT INTO event(observed,category,level,service,message,ip,bucket,
+                                  fingerprint,source,login_user,pending)
+                SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11 WHERE NOT EXISTS (
+                  SELECT 1 FROM event WHERE fingerprint=?8 AND source<>?9 AND observed BETWEEN ?1-2000 AND ?1+2000
+                ) ON CONFLICT(bucket,fingerprint,level) WHERE bucket IS NOT NULL
+                DO UPDATE SET occurrences=occurrences+1, observed=max(observed,excluded.observed)
+                WHERE event.source=excluded.source",
+            )
+            .bind(e.observed_at_millis)
+            .bind(e.category)
+            .bind(e.level)
+            .bind(e.service)
+            .bind(e.message)
+            .bind(e.ip)
+            .bind(bucket)
+            .bind(entry.fingerprint)
+            .bind(source)
+            .bind(entry.user)
+            .bind(notice)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query("INSERT OR REPLACE INTO position VALUES(?,?)")
+            .bind(source)
+            .bind(cursor)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await
+    }
+
+    pub async fn read(&self, q: ReadServerEvents) -> Result<ServerEvents, sqlx::Error> {
+        let cutoff = self.cutoff();
+        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT id,observed,category,level,service,message,ip,occurrences FROM event WHERE observed>=",
+        );
+        query.push_bind(cutoff);
+        if q.before_id > 0 {
+            query
+                .push(" AND (observed,id)<(")
+                .push_bind(q.before_millis)
+                .push(",")
+                .push_bind(q.before_id)
+                .push(")");
+        }
+        if !q.category.is_empty() {
+            query.push(" AND category=").push_bind(q.category);
+        }
+        if !q.search.is_empty() {
+            query.push(" AND instr(lower(service||' '||message||' '||ip||' '||level||' '||replace(category,'_',' ')),lower(")
+                .push_bind(q.search).push("))>0");
+        }
+        let mut rows: Vec<ServerEvent> = query
+            .push(" ORDER BY observed DESC,id DESC LIMIT ")
+            .push_bind(SERVER_EVENT_LIMIT as i64 + 1)
+            .build_query_as::<(i64, i64, String, String, String, String, String, i64)>()
+            .fetch_all(&self.db)
+            .await?
+            .into_iter()
+            .map(
+                |(id, observed_at_millis, category, level, service, message, ip, occurrences)| {
+                    ServerEvent {
+                        id,
+                        observed_at_millis,
+                        category,
+                        level,
+                        service,
+                        message,
+                        ip,
+                        occurrences,
+                    }
+                },
+            )
+            .collect();
+        let more = rows.len() > SERVER_EVENT_LIMIT;
+        rows.truncate(SERVER_EVENT_LIMIT);
+        let (failed_logins, blocked_ips, last_login_ip) = sqlx::query_as::<_, (i64, i64, Option<String>)>(
+            "SELECT (SELECT coalesce(sum(occurrences),0) FROM event WHERE category='failed_login' AND observed>=?1),
+             (SELECT count(DISTINCT ip) FROM event WHERE category='blocked_ip' AND ip<>'' AND observed>=?1),
+             (SELECT ip FROM event WHERE category='successful_login' AND observed>=?1 ORDER BY observed DESC,id DESC LIMIT 1)",
+        )
+            .bind(cutoff).fetch_one(&self.db).await?;
+        let mut page = ServerEvents {
+            rows,
+            more,
+            failed_logins,
+            blocked_ips,
+            last_login_ip: last_login_ip.unwrap_or_default(),
+            retention_days: self.days,
+            collecting: self.collecting.load(Ordering::Relaxed)
+                || self.files.load(Ordering::Relaxed),
+            ..Default::default()
+        };
+        review::ssh(&self.root, &mut page).await;
+        Ok(page)
+    }
+}

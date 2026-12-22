@@ -124,6 +124,9 @@ pub async fn run(
         capabilities.push(Capability::VulnerabilityScan);
         capabilities.push(Capability::TargetedVulnerabilityScan);
     }
+    if repository.events.is_some() {
+        capabilities.push(Capability::ServerEvents);
+    }
     let hello = AgentHello {
         agent_id: enrollment.into(),
         boot_id: telemetry.boot.clone(),
@@ -452,6 +455,11 @@ async fn drive(
                             operation_watches.spawn(remote.clone().watch_operation(request.operation_id, sender.clone()));
                         }
                     }
+                    Some(server_frame::Payload::LoginAck(id)) => {
+                        if let Some(events) = &repository.events {
+                            events.acknowledge(id);
+                        }
+                    }
                     Some(server_frame::Payload::UptimeMonitors(value)) => {
                         uptime.replace(value.monitors);
                         uptime_synced = true;
@@ -557,7 +565,10 @@ async fn drive(
             },
             _ = image_checks.join_next(), if !image_checks.is_empty() => {},
             _ = heartbeat.tick() => {
-                queue(sender, Payload::Heartbeat(Heartbeat { sent_at: Some(Timestamp::from(SystemTime::now())) }))?;
+                queue(sender, Payload::Heartbeat(Heartbeat {
+                    login: repository.events.as_ref().and_then(|events| events.pending()),
+                    sent_at: Some(Timestamp::from(SystemTime::now())),
+                }))?;
             }
         }
         if requested && cursor_received {
