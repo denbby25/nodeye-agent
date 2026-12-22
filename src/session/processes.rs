@@ -9,9 +9,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nodeye_agent::protocol::{HostProcess, HostProcessPage, ProcessSort, ReadHostProcesses};
+use nodeye_agent::protocol::{
+    HostProcess, HostProcessPage, ProcessChartRankings, ProcessSort, ReadHostProcesses,
+};
 use nodeye_monitoring::docker::MAX_PROCESS_SEARCH_BYTES;
-use tokio::{sync::Mutex, task, time};
+use tokio::{
+    sync::{Mutex, watch},
+    task, time,
+};
 
 use crate::repository::{
     PROCESS_SAMPLE_INTERVAL_MILLIS, ProcessReading, ProcessUsage, Repository, now_millis,
@@ -269,6 +274,7 @@ pub(crate) async fn record_process_usage(
     proc: PathBuf,
     agent_boot: String,
     repository: Repository,
+    rankings: watch::Sender<Option<(i64, ProcessChartRankings)>>,
 ) {
     let boot = tokio::fs::read_to_string(proc.join("sys/kernel/random/boot_id"))
         .await
@@ -291,11 +297,13 @@ pub(crate) async fn record_process_usage(
         let error = match result {
             Ok(Ok((observed_at, usage, baseline))) => {
                 previous = Some(baseline);
-                repository
+                let result = repository
                     .store_process_usage(&boot, observed_at, &usage)
-                    .await
-                    .err()
-                    .map(|error| error.to_string())
+                    .await;
+                if result.is_ok() {
+                    rankings.send_replace(Some((observed_at, usage.chart_rankings(observed_at))));
+                }
+                result.err().map(|error| error.to_string())
             }
             Ok(Err(error)) => {
                 previous = None;

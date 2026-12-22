@@ -61,7 +61,11 @@ impl Bucket {
     fn finish(self, start_millis: i64) -> MetricBucket {
         let mut rows: Vec<_> = self.rows.into_values().collect();
         rows.sort_unstable_by(|a, b| a.id.cmp(&b.id));
-        MetricBucket { start_millis, rows }
+        MetricBucket {
+            start_millis,
+            rows,
+            process_rankings: None,
+        }
     }
 }
 

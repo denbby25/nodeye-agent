@@ -1,9 +1,16 @@
 use nodeye_agent::protocol::{
-    ActivityHistory, DockerEvent, DockerEvents, ProcessPeak, ProcessPeaks, ProcessSort,
-    ReadActivityHistory, activity_history::Result as Reply, read_activity_history::Query,
+    ActivityHistory, DockerEvent, DockerEvents, ProcessChartRankings, ProcessPeak, ProcessPeaks,
+    ProcessSort, ReadActivityHistory, activity_history::Result as Reply,
+    read_activity_history::Query,
 };
 use nodeye_monitoring::activity::{DOCKER_EVENT_LIMIT, MAX_PROCESS_WINDOW_MILLIS, PROCESS_LIMIT};
+use nodeye_monitoring::charts::{PROCESS_CHART_LIMIT, Series};
 use sqlx::QueryBuilder;
+use std::{
+    collections::BTreeMap,
+    io,
+    time::{Duration, Instant},
+};
 use uuid::Uuid;
 
 use super::{Repository, now_millis};
@@ -25,7 +32,116 @@ pub(crate) struct ProcessReading {
     pub value: f64,
 }
 
+impl ProcessUsage {
+    pub(crate) fn chart_rankings(&self, observed_at: i64) -> ProcessChartRankings {
+        let top = |metric, available: bool| {
+            if !available {
+                return None;
+            }
+            let mut rows: Vec<_> = self
+                .rows
+                .iter()
+                .filter(|row| row.metric == metric)
+                .collect();
+            rows.sort_unstable_by(|a, b| b.value.total_cmp(&a.value).then(a.pid.cmp(&b.pid)));
+            Some(ProcessPeaks {
+                rows: rows
+                    .into_iter()
+                    .take(PROCESS_CHART_LIMIT)
+                    .map(|row| ProcessPeak {
+                        pid: row.pid,
+                        name: row.name.clone(),
+                        value: row.value,
+                        peak: Some(row.value),
+                        peak_at_millis: Some(observed_at),
+                    })
+                    .collect(),
+            })
+        };
+        ProcessChartRankings {
+            cpu: top(ProcessSort::Cpu, self.cpu_available),
+            memory: top(ProcessSort::Memory, self.memory_available),
+        }
+    }
+}
+
 impl Repository {
+    /// Return the union of the top processes by average and peak for each chart interval.
+    pub(crate) async fn process_chart_rankings(
+        &self,
+        series: Series,
+        start: i64,
+        end: i64,
+        step: i64,
+    ) -> Result<BTreeMap<i64, ProcessPeaks>, sqlx::Error> {
+        let metric = if series == Series::Cpu {
+            ProcessSort::Cpu
+        } else {
+            ProcessSort::Memory
+        };
+        let pool = self.pool.clone();
+        let cutoff = now_millis() - self.retention_millis;
+        let sql = "WITH bounds AS (
+                SELECT ?3 + ((observed_at_millis - ?3) / ?5) * ?5 AS bucket,
+                       min(slot) AS first, max(slot) AS last,
+                       count(*) FILTER (WHERE CASE ?1 WHEN ?2 THEN cpu_available ELSE memory_available END) AS samples
+                FROM process_usage_snapshot
+                WHERE observed_at_millis >= max(?3, ?6) AND observed_at_millis < ?4
+                GROUP BY bucket
+             ), ranked AS (
+                SELECT bucket, pid, name, boot_id, started,
+                       sum(value * (min(last_slot, last) - max(first_slot, first) + 1)) / samples AS average,
+                       max(value) AS peak, max(first_slot, first) AS peak_slot
+                FROM bounds CROSS JOIN process_usage_span
+                WHERE samples > 0 AND metric = ?1 AND last_slot >= first AND first_slot <= last
+                GROUP BY bucket, boot_id, pid, started
+             ), positions AS (
+                SELECT *, row_number() OVER (PARTITION BY bucket ORDER BY average DESC, pid, boot_id, started) AS average_rank,
+                          row_number() OVER (PARTITION BY bucket ORDER BY peak DESC, pid, boot_id, started) AS peak_rank
+                FROM ranked
+             )
+             SELECT bucket, pid, name, average, peak, observed_at_millis
+             FROM positions JOIN process_usage_snapshot ON slot = peak_slot
+             WHERE average_rank <= ?7 OR peak_rank <= ?7
+             ORDER BY bucket, pid, boot_id, started";
+        // Keep optional ranking reads short so the shared SQLite connection can
+        // return to one-second sampling. The task removes the progress handler
+        // even if the history transfer stops waiting for its reply.
+        let rows = tokio::spawn(async move {
+            let mut connection = pool.acquire().await?;
+            let deadline = Instant::now() + Duration::from_millis(600);
+            connection
+                .lock_handle()
+                .await?
+                .set_progress_handler(10_000, move || Instant::now() < deadline);
+            let result = sqlx::query_as::<_, (i64, u32, String, f64, f64, i64)>(sql)
+                .bind(metric as i32)
+                .bind(ProcessSort::Cpu as i32)
+                .bind(start)
+                .bind(end)
+                .bind(step)
+                .bind(cutoff)
+                .bind(PROCESS_CHART_LIMIT as i64)
+                .fetch_all(&mut *connection)
+                .await;
+            connection.lock_handle().await?.remove_progress_handler();
+            result
+        })
+        .await
+        .map_err(|error| sqlx::Error::Io(io::Error::other(error)))??;
+        let mut buckets = BTreeMap::<i64, ProcessPeaks>::new();
+        for (bucket, pid, name, value, peak, at) in rows {
+            buckets.entry(bucket).or_default().rows.push(ProcessPeak {
+                pid,
+                name,
+                value,
+                peak: Some(peak),
+                peak_at_millis: Some(at),
+            });
+        }
+        Ok(buckets)
+    }
+
     pub(crate) async fn store_process_usage(
         &self,
         boot: &str,
@@ -285,6 +401,45 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn live_process_rankings_are_bounded_and_keep_unavailable_metrics_distinct() {
+        let usage = ProcessUsage {
+            cpu_available: true,
+            memory_available: false,
+            rows: (1..=8)
+                .map(|pid| ProcessReading {
+                    metric: ProcessSort::Cpu,
+                    pid,
+                    started: 1,
+                    name: format!("process-{pid}"),
+                    value: f64::from(pid),
+                })
+                .collect(),
+        };
+        let rankings = usage.chart_rankings(30_000);
+        assert!(rankings.memory.is_none());
+        let rows = rankings.cpu.unwrap().rows;
+        assert_eq!(
+            rows.iter().map(|row| row.pid).collect::<Vec<_>>(),
+            [8, 7, 6]
+        );
+        assert!(
+            rows.iter()
+                .all(|row| row.peak == Some(row.value) && row.peak_at_millis == Some(30_000))
+        );
+        assert!(
+            ProcessUsage {
+                cpu_available: true,
+                ..Default::default()
+            }
+            .chart_rankings(30_000)
+            .cpu
+            .unwrap()
+            .rows
+            .is_empty()
+        );
+    }
+
     #[tokio::test]
     async fn legacy_and_new_process_queries_span_a_sampling_upgrade()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -430,6 +585,42 @@ mod tests {
         .fetch_one(&repository.pool)
         .await?;
         assert_eq!(spans, 3, "unchanged readings should extend adjacent spans");
+
+        let step = 180 * interval;
+        for (series, metric) in [
+            (Series::Cpu, ProcessSort::Cpu),
+            (Series::Memory, ProcessSort::Memory),
+        ] {
+            let preloaded = repository
+                .process_chart_rankings(series, start, end, step)
+                .await?;
+            assert_eq!(preloaded.len(), 2);
+            for bucket in [start, start + step] {
+                let cached = &preloaded[&bucket].rows;
+                assert!(cached.len() <= PROCESS_CHART_LIMIT * 2);
+                for by_peak in [false, true] {
+                    let Reply::ProcessPeaks(expected) = repository
+                        .process_statistics(&ReadProcessPeaks {
+                            metric: metric.into(),
+                            start_millis: bucket,
+                            end_millis: bucket + step,
+                            by_peak,
+                            statistics: true,
+                        })
+                        .await?
+                    else {
+                        panic!("expected process statistics");
+                    };
+                    assert!(
+                        expected
+                            .rows
+                            .iter()
+                            .take(PROCESS_CHART_LIMIT)
+                            .all(|row| cached.contains(row))
+                    );
+                }
+            }
+        }
 
         for (metric, scale) in [(ProcessSort::Cpu, 1.0), (ProcessSort::Memory, 1000.0)] {
             let result = repository
