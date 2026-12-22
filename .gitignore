@@ -44,6 +44,7 @@
 !/src/gpu/nvidia.rs
 !/src/recreate/worker.rs
 !/src/repository/activity.rs
+!/src/repository/statistics.rs
 !/src/storage/
 !/src/storage/directory.rs
 !/src/vulnerabilities/batched.rs

@@ -1,4 +1,5 @@
 mod activity;
+mod statistics;
 pub(crate) use activity::{PROCESS_SAMPLE_INTERVAL_MILLIS, ProcessReading, ProcessUsage};
 
 use std::{collections::VecDeque, io, path::Path, time::Duration};
@@ -213,6 +214,7 @@ impl Repository {
             .persistent(false)
             .execute(&mut *tx)
             .await?;
+        statistics::store(&mut tx, metrics).await?;
         prune(&mut tx, now_millis() - self.retention_millis).await?;
         sqlx::query("DELETE FROM container_operation WHERE created_at < unixepoch() - 2592000")
             .execute(&mut *tx)
@@ -226,6 +228,11 @@ impl Repository {
 }
 
 async fn prune(connection: &mut SqliteConnection, cutoff: i64) -> Result<u64, sqlx::Error> {
+    sqlx::query("DELETE FROM chart_statistics WHERE start_ms < ? AND last_ms < ?")
+        .bind(cutoff)
+        .bind(cutoff)
+        .execute(&mut *connection)
+        .await?;
     let result = sqlx::query(
         "DELETE FROM metric_batches WHERE id IN (
              SELECT id FROM metric_batches WHERE observed_at_millis < ?

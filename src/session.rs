@@ -113,6 +113,7 @@ pub async fn run(
         Capability::ContainerRemove,
         Capability::MetricHistory,
         Capability::MetricHistorySeries,
+        Capability::ChartStatistics,
         Capability::ParallelMetricHistory,
         Capability::ParallelDockerMetricHistory,
         Capability::DockerPrune,
@@ -554,7 +555,7 @@ async fn drive(
                         } else {
                             log::debug!("Rejected metric history request because its concurrency limit was reached");
                             queue(sender, Payload::MetricHistory(wire::MetricHistoryChunk {
-                                request_id: request.request_id, failed: true, done: true, sample: None,
+                                request_id: request.request_id, failed: true, done: true, ..Default::default()
                             }))?;
                         }
                     }
@@ -604,6 +605,11 @@ async fn send_history(
     let valid = Uuid::parse_str(&id).is_ok()
         && request.start_millis > 0
         && step >= 30_000
+        && (!request.statistics
+            || (series.supports_statistics()
+                && request.start_millis % 30_000 == 0
+                && step % 30_000 == 0
+                && request.end_millis % 30_000 == 0))
         && bounds.is_some_and(|span| span > 0 && span <= 30 * 86_400_000 && span <= step * 120);
     let complete = valid
         && time::timeout(HISTORY_SEND_TIMEOUT, async {
@@ -611,6 +617,33 @@ async fn send_history(
             while start < request.end_millis {
                 // Release SQLite before sending so network backpressure cannot block sampling.
                 let end = start + (request.end_millis - start).min(step * HISTORY_READ_BUCKETS);
+                if request.statistics {
+                    let buckets = repository
+                        .statistics(series, start, end, step, &samples)
+                        .await
+                        .map_err(|error| {
+                            log::warn!("Metric statistics request {id} failed: {error}")
+                        })
+                        .ok()?;
+                    for bucket in buckets {
+                        let chunk = wire::MetricHistoryChunk {
+                            request_id: id.clone(),
+                            bucket: Some(bucket),
+                            ..Default::default()
+                        };
+                        if chunk.encoded_len() > 512 * 1024 - 16 {
+                            return None;
+                        }
+                        sender
+                            .send(AgentFrame {
+                                payload: Some(Payload::MetricHistory(chunk)),
+                            })
+                            .await
+                            .ok()?;
+                    }
+                    start = end;
+                    continue;
+                }
                 let rows = repository
                     .history(start, end, step)
                     .await
@@ -632,6 +665,7 @@ async fn send_history(
                     let chunk = wire::MetricHistoryChunk {
                         request_id: id.clone(),
                         sample: Some(sample),
+                        bucket: None,
                         done: false,
                         failed: false,
                     };
@@ -668,6 +702,7 @@ async fn send_history(
                 sample: None,
                 done: true,
                 failed: !complete,
+                bucket: None,
             })),
         }),
     )
@@ -805,6 +840,7 @@ mod tests {
     use super::*;
     use nodeye_monitoring::{
         charts::{Fields, Selection, Series, Window},
+        commands::{Command, Operation, Request as MobileRequest},
         gateway::Gateway,
     };
 
@@ -840,6 +876,127 @@ mod tests {
         assert!(docker.host.is_none());
         assert_eq!(docker.containers.len(), 500);
         assert_eq!(docker.containers[0].host_cpu_percent, Some(5.0));
+    }
+
+    #[tokio::test]
+    async fn statistics_are_opt_in_and_require_a_capable_peer() -> Result<(), Box<dyn Error>> {
+        let repository = Repository::open(Path::new(":memory:"), 30).await?;
+        let start = crate::repository::now_millis() / 30_000 * 30_000 - 30_000;
+        let sample = |offset, value| MetricBatch {
+            observed_at: Some(Timestamp::from(
+                SystemTime::UNIX_EPOCH + Duration::from_millis((start + offset) as u64),
+            )),
+            host: Some(wire::HostMetrics {
+                cpu_percent: Some(value),
+                ..Default::default()
+            }),
+            containers: vec![wire::ContainerMetrics {
+                docker_id: "worker".into(),
+                host_cpu_percent: Some(value),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let telemetry = Telemetry::new(None);
+        let persisted = VecDeque::from([sample(1000, 96.0), sample(2000, 12.0)]);
+        repository.store(&persisted).await?;
+        for batch in persisted {
+            telemetry.push(batch, None);
+        }
+        telemetry.push(sample(3000, 6.0), None);
+        let end = start + 30_000;
+        for capable in [false, true] {
+            let gateway = Gateway::default();
+            let agent = Uuid::new_v4();
+            let (commands, mut incoming) = mpsc::channel(1);
+            let (cancel, _cancelled) = tokio::sync::watch::channel(false);
+            let mut capabilities = vec![
+                Capability::MetricHistory.into(),
+                Capability::MetricHistorySeries.into(),
+            ];
+            if capable {
+                capabilities.push(Capability::ChartStatistics.into());
+            }
+            gateway.register(
+                agent,
+                &AgentHello {
+                    capabilities,
+                    ..Default::default()
+                },
+                commands,
+                cancel,
+                Arc::default(),
+            )?;
+            assert_eq!(gateway.chart_statistics(agent), capable);
+            for (series, fields, key) in [
+                ("cpu", Fields::Host, "cpu"),
+                ("docker_cpu", Fields::Docker, "worker"),
+            ] {
+                for statistics in [false, true] {
+                    let mut chart = serde_json::json!({"series":series});
+                    if statistics {
+                        chart["statistics"] = true.into();
+                    }
+                    let request: MobileRequest<serde_json::Value> =
+                        serde_json::from_value(serde_json::json!({
+                            "id":Uuid::new_v4(), "op":"chart_history", "agent":agent,
+                            "range":"1h", "end":end, "chart":chart
+                        }))?;
+                    let Operation::Monitoring(Command::ChartHistory(query)) = request.command
+                    else {
+                        panic!("invalid chart request");
+                    };
+                    let window = query.window(chrono::Utc::now(), fields).unwrap();
+                    let history = gateway.history(agent, &window, None, fields, None, query.chart);
+                    if statistics && !capable {
+                        assert_eq!(history.await.unwrap_err().1, "statistics_unavailable");
+                        assert!(incoming.try_recv().is_err());
+                        continue;
+                    }
+                    let peer = async {
+                        let Some(server_frame::Payload::ReadMetricHistory(query)) =
+                            incoming.recv().await.unwrap().unwrap().payload
+                        else {
+                            panic!("missing read")
+                        };
+                        assert_eq!(query.statistics, statistics);
+                        let tail = telemetry.history_tail(&query);
+                        let (sender, mut outgoing) = mpsc::channel(4);
+                        send_history(repository.clone(), sender, query, tail).await;
+                        while let Some(AgentFrame {
+                            payload: Some(Payload::MetricHistory(chunk)),
+                        }) = outgoing.recv().await
+                        {
+                            let (_, reply) = gateway.history_sender(agent, &chunk).unwrap();
+                            reply.send(chunk).await.unwrap();
+                        }
+                    };
+                    let (frames, ()) = tokio::join!(history, peer);
+                    let frames = frames.unwrap();
+                    assert_eq!(frames.len(), 1);
+                    let frame = &frames[0];
+                    if statistics {
+                        assert_eq!(
+                            frame["statistics"][0],
+                            serde_json::json!([key, null, 38.0, 96.0, start + 1000, 3])
+                        );
+                    } else {
+                        assert!(frame.get("statistics").is_none());
+                        if fields == Fields::Host {
+                            assert_eq!(frame["cpu"], 6.0);
+                        } else {
+                            assert_eq!(
+                                frame["containers"][0],
+                                serde_json::json!([
+                                    "worker", null, 6.0, null, null, null, null, null
+                                ])
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -896,6 +1053,7 @@ mod tests {
                 Fields::Host,
                 None,
                 Some(Selection {
+                    statistics: false,
                     series,
                     gpu_id: None,
                 }),

@@ -77,7 +77,11 @@ impl Telemetry {
                 && (request.start_millis..request.end_millis).contains(&time)
             {
                 samples
-                    .entry((time - request.start_millis) / step)
+                    .entry(if request.statistics {
+                        time
+                    } else {
+                        (time - request.start_millis) / step
+                    })
                     .or_insert_with(|| batch.clone());
             }
         }

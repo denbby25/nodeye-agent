@@ -11,6 +11,7 @@
 !src/gpu/nvidia.rs
 !src/recreate/worker.rs
 !src/repository/activity.rs
+!src/repository/statistics.rs
 !src/storage/directory.rs
 !src/vulnerabilities/batched.rs
 !src/vulnerabilities/host_report.rs
