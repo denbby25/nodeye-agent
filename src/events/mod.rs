@@ -1,5 +1,6 @@
 mod collect;
 mod parse;
+mod retention;
 mod review;
 
 use crate::config::Config;
@@ -58,6 +59,7 @@ async fn open(path: &Path) -> Result<SqlitePool, Error> {
         .connect_with(options)
         .await?;
     sqlx::migrate!("./event-migrations").run(&db).await?;
+    retention::trim(&mut *db.acquire().await?).await?;
     Ok(db)
 }
 
@@ -161,25 +163,6 @@ impl Events {
         }))
     }
 
-    async fn prune(&self) -> Result<(), sqlx::Error> {
-        let cutoff = self.cutoff();
-        loop {
-            let deleted = sqlx::query(
-                "DELETE FROM event WHERE id IN (SELECT id FROM event WHERE observed<? LIMIT 1000)",
-            )
-            .bind(cutoff)
-            .execute(&self.db)
-            .await?
-            .rows_affected();
-            if deleted > 0 {
-                self.revision.fetch_add(1, Ordering::Relaxed);
-            }
-            if deleted < 1000 {
-                return Ok(());
-            }
-        }
-    }
-
     async fn position(&self, source: &str) -> Result<Option<String>, sqlx::Error> {
         sqlx::query_scalar("SELECT cursor FROM position WHERE source=?")
             .bind(source)
@@ -217,11 +200,11 @@ impl Events {
                 WHERE event.source=excluded.source",
             )
             .bind(e.observed_at_millis)
-            .bind(e.category)
-            .bind(e.level)
-            .bind(e.service)
-            .bind(e.message)
-            .bind(e.ip)
+            .bind(&e.category)
+            .bind(&e.level)
+            .bind(&e.service)
+            .bind(&e.message)
+            .bind(&e.ip)
             .bind(bucket)
             .bind(entry.fingerprint)
             .bind(source)
@@ -229,7 +212,13 @@ impl Events {
             .bind(notice)
             .execute(&mut *tx)
             .await?;
-            changed |= result.rows_affected() > 0;
+            if result.rows_affected() > 0 {
+                retention::record(&mut tx, &e).await?;
+                changed = true;
+            }
+        }
+        if changed {
+            retention::trim(&mut tx).await?;
         }
         sqlx::query("INSERT OR REPLACE INTO position VALUES(?,?)")
             .bind(source)
@@ -264,11 +253,12 @@ impl Events {
             query.push(" AND instr(lower(service||' '||message||' '||ip||' '||level||' '||replace(category,'_',' ')),lower(")
                 .push_bind(q.search).push("))>0");
         }
+        let mut tx = self.db.begin().await?;
         let mut rows: Vec<ServerEvent> = query
             .push(" ORDER BY observed DESC,id DESC LIMIT ")
             .push_bind(SERVER_EVENT_LIMIT as i64 + 1)
             .build_query_as::<(i64, i64, String, String, String, String, String, i64)>()
-            .fetch_all(&self.db)
+            .fetch_all(&mut *tx)
             .await?
             .into_iter()
             .map(
@@ -288,12 +278,22 @@ impl Events {
             .collect();
         let more = rows.len() > SERVER_EVENT_LIMIT;
         rows.truncate(SERVER_EVENT_LIMIT);
-        let (failed_logins, blocked_ips, last_login_ip) = sqlx::query_as::<_, (i64, i64, Option<String>)>(
-            "SELECT (SELECT coalesce(sum(occurrences),0) FROM event WHERE category='failed_login' AND observed>=?1),
-             (SELECT count(DISTINCT ip) FROM event WHERE category='blocked_ip' AND ip<>'' AND observed>=?1),
-             (SELECT ip FROM event WHERE category='successful_login' AND observed>=?1 ORDER BY observed DESC,id DESC LIMIT 1)",
-        )
-            .bind(cutoff).fetch_one(&self.db).await?;
+        let (failed_logins, blocked_ips, last_login_ip) =
+            sqlx::query_as::<_, (i64, i64, Option<String>)>(
+                "SELECT failed_logins - (
+                SELECT coalesce(sum(attempts),0) FROM failed_login_minute
+                WHERE minute<=?1/60000 AND observed<?1
+             ), blocked_ips - (
+                SELECT count(*) FROM blocked_address WHERE observed<?1
+             ), (
+                SELECT ip FROM event WHERE category='successful_login' AND observed>=?1
+                ORDER BY observed DESC,id DESC LIMIT 1
+             ) FROM security_totals",
+            )
+            .bind(cutoff)
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.commit().await?;
         let page = ServerEvents {
             rows,
             more,
