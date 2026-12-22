@@ -29,6 +29,8 @@
 !/docker/
 !/docker/agent.toml
 !/src/
+!/src/events/
+!/src/events/*.rs
 !/src/gpu/
 !/src/recreate/
 !/src/repository/
@@ -52,6 +54,8 @@
 !/src/session/*.rs
 !/src/uptime/*.rs
 !/src/uptime/checks/*.rs
+!/event-migrations/
+!/event-migrations/*.sql
 !/migrations/
 !/migrations/*.sql
 !/proto/

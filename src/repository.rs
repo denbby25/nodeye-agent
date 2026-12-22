@@ -17,6 +17,7 @@ const PRUNE_JOURNAL_RETENTION_SECONDS: i64 = 7 * 24 * 60 * 60;
 
 #[derive(Clone)]
 pub(crate) struct Repository {
+    pub events: Option<crate::events::Events>,
     pool: SqlitePool,
     retention_millis: i64,
 }
@@ -50,6 +51,7 @@ impl Repository {
             while prune(&mut connection, cutoff).await? == PRUNE_BATCH_SIZE as u64 {}
         }
         Ok(Self {
+            events: None,
             pool,
             retention_millis,
         })

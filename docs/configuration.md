@@ -18,6 +18,7 @@ On native Linux, copy [agent.example.toml](../agent.example.toml) to `agent.toml
 | `storage_paths` | `NODEYE_AGENT_STORAGE_PATHS` | Override automatic disk discovery with agent-visible filesystem paths. The environment form is comma-separated. An empty list disables disk collection. |
 | `database_path` | `NODEYE_AGENT_DATABASE_PATH` | SQLite file. Defaults to `nodeye-agent.sqlite3` locally and `/var/lib/nodeye/agent.sqlite3` in Docker. |
 | `retention_days` | `NODEYE_AGENT_RETENTION_DAYS` | Number of days of raw samples to retain. Defaults to 30. |
+| `event_retention_days` | `NODEYE_AGENT_EVENT_RETENTION_DAYS` | Days of server events to keep in `<database_path>.<enrollment>.events.sqlite3`. Defaults to 30 and must be positive. |
 | `docker_concurrency` | `NODEYE_AGENT_DOCKER_CONCURRENCY` | Maximum containers queried concurrently during a polling cycle. Defaults to 16. |
 | `poll_timeout_ms` | `NODEYE_AGENT_POLL_TIMEOUT_MS` | Per-cycle collection budget from 1 to 999 ms. Defaults to 850 ms. |
 | `uptime_push_bind` | `NODEYE_AGENT_UPTIME_PUSH_BIND` | Optional agent listen address for private push checks. |
@@ -31,6 +32,14 @@ For a self-hosted server, use the origin shown in the server console. For HTTPS,
 The agent reconnects with backoff if the stream ends. The connected agent can start, stop, restart, recreate, and remove containers through its Docker socket. Stop and Remove are disabled for Nodeye agent containers. A bridge-networked agent needs a published port only when a push listener is enabled and senders need to reach it from outside the container network.
 
 For container overrides, add variables under `services.agent.environment` in a local `compose.override.yaml`. Compose reads `.env` for interpolation. An entry there reaches the container only when the Compose file references it. For a private CA, also bind-mount the PEM file read-only at the configured container path.
+
+## Server events
+
+Collection starts with new records. The agent follows the host system journal with `journalctl` and falls back to readable system logs such as `auth.log`, `secure`, `messages`, and `syslog`. It also reads separate audit, Fail2ban, and package logs when available. Keep the database directory persistent so journal cursors, file offsets, and pending login notifications survive restarts. The Docker image uses the existing read-only host mount.
+
+The review counts failed attempts and distinct IPs seen in block records over the retention window. An IP can remain in that count after its ban expires. SSH checks cover global settings. The native agent tries `sshd -T`. For mounted hosts the agent reads explicit directives and standard configuration snippets. Unresolved settings stay unverified.
+
+Successful login notifications use OpenSSH and Dropbear authentication records and recognized console or desktop login sessions. Routine cron, sudo, and service sessions do not trigger them. An automated client using a real SSH account can produce the same authentication record as a person.
 
 ## Private container registries
 

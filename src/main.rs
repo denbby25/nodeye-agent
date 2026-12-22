@@ -5,6 +5,7 @@ mod config;
 mod docker;
 mod docker_identity;
 mod docker_resources;
+mod events;
 mod gpu;
 mod host;
 mod image_updates;
@@ -73,7 +74,11 @@ async fn serve(log_zone: Option<watch::Sender<Tz>>) -> Result<(), Box<dyn Error>
     let enrollment = config.enrollment_id()?;
     let authorization = config.server_authorization()?;
     let telemetry = session::Telemetry::new(log_zone);
-    let repository = Repository::open(&config.database_path, config.retention_days).await?;
+    let mut repository = Repository::open(&config.database_path, config.retention_days).await?;
+    match events::Events::start(&config, &enrollment).await {
+        Ok(events) => repository.events = Some(events),
+        Err(error) => log::warn!("Server events unavailable: {error}"),
+    }
     log::info!("SQLite ready and migrations checked");
     log::info!("Connecting to server at {}", server_endpoint.uri());
 

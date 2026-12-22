@@ -5,6 +5,7 @@ FROM rust:1.100-bookworm AS build
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY migrations ./migrations
+COPY event-migrations ./event-migrations
 COPY src ./src
 RUN cargo build --locked --release
 
@@ -12,7 +13,7 @@ RUN cargo build --locked --release
 FROM ubuntu:26.04 AS runtime
 RUN apt-get update \
     && apt-get upgrade -y \
-    && apt-get install -y --no-install-recommends ca-certificates libssl3t64 libcap2-bin iputils-ping openssh-client \
+    && apt-get install -y --no-install-recommends ca-certificates libssl3t64 libcap2-bin iputils-ping openssh-client systemd \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=trivy /usr/local/bin/trivy /usr/local/bin/trivy
 RUN trivy --version

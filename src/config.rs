@@ -31,6 +31,7 @@ pub(crate) struct Config {
     pub storage_paths: Option<Vec<PathBuf>>,
     pub database_path: PathBuf,
     pub retention_days: u32,
+    pub event_retention_days: u32,
     pub docker_concurrency: usize,
     pub poll_timeout_ms: u64,
     pub uptime_push_bind: Option<std::net::SocketAddr>,
@@ -55,6 +56,7 @@ impl Default for Config {
             storage_paths: None,
             database_path: "nodeye-agent.sqlite3".into(),
             retention_days: 30,
+            event_retention_days: 30,
             docker_concurrency: 16,
             poll_timeout_ms: 850,
             uptime_push_bind: None,
@@ -126,6 +128,10 @@ impl Config {
             );
         }
         apply_env("NODEYE_AGENT_DATABASE_PATH", &mut config.database_path)?;
+        apply_env(
+            "NODEYE_AGENT_EVENT_RETENTION_DAYS",
+            &mut config.event_retention_days,
+        )?;
         apply_env("NODEYE_AGENT_RETENTION_DAYS", &mut config.retention_days)?;
         apply_env(
             "NODEYE_AGENT_DOCKER_CONCURRENCY",
@@ -144,6 +150,9 @@ impl Config {
             return Err("uptime_push_url requires a listener and an HTTP(S) origin".into());
         }
 
+        if config.event_retention_days == 0 {
+            return Err("event_retention_days must be greater than zero".into());
+        }
         if config.retention_days == 0 || config.docker_concurrency == 0 {
             return Err("retention_days and docker_concurrency must be greater than zero".into());
         }
