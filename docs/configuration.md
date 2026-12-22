@@ -5,6 +5,7 @@ On native Linux, copy [agent.example.toml](../agent.example.toml) to `agent.toml
 | TOML | Environment variable | Purpose |
 | --- | --- | --- |
 | — | `NODEYE_AGENT_CONFIG` | Configuration file path. Defaults to `agent.toml` in the working directory for native runs. The image sets `/etc/nodeye/agent.toml`. |
+| — | `NODEYE_AGENT_HEALTH_SOCKET` | Local Unix socket that reports healthy while the agent has an established server session. Unset for native runs. The image sets `/run/nodeye-agent-health.sock`. |
 | `server_url` | `NODEYE_AGENT_SERVER_URL` | Outbound gRPC origin, including the scheme and any non-default port. Defaults to `https://api.nodeye.app`. |
 | `server_key` | `NODEYE_AGENT_SERVER_KEY` | Server-issued enrollment token. Supply it here, in TOML, or through a token file. |
 | — | `NODEYE_AGENT_SERVER_KEY_FILE` | Read the enrollment key from a file. Accepts one trailing newline. |
