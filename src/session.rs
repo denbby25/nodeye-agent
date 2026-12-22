@@ -114,6 +114,7 @@ pub async fn run(
         Capability::MetricHistory,
         Capability::MetricHistorySeries,
         Capability::ChartStatistics,
+        Capability::ProcessChartRankings,
         Capability::ParallelMetricHistory,
         Capability::ParallelDockerMetricHistory,
         Capability::DockerPrune,
@@ -605,6 +606,8 @@ async fn send_history(
     let valid = Uuid::parse_str(&id).is_ok()
         && request.start_millis > 0
         && step >= 30_000
+        && (!request.process_rankings
+            || (request.statistics && series.supports_process_rankings()))
         && (!request.statistics
             || (series.supports_statistics()
                 && request.start_millis % 30_000 == 0
@@ -625,7 +628,24 @@ async fn send_history(
                             log::warn!("Metric statistics request {id} failed: {error}")
                         })
                         .ok()?;
-                    for bucket in buckets {
+                    let mut rankings = if request.process_rankings && !buckets.is_empty() {
+                        repository
+                            .process_chart_rankings(series, start, end, step)
+                            .await
+                            .map_err(|error| {
+                                log::warn!(
+                                    "Process rankings request {id} could not read SQLite: {error}"
+                                )
+                            })
+                            .ok()
+                    } else {
+                        None
+                    };
+                    for mut bucket in buckets {
+                        if let Some(rankings) = &mut rankings {
+                            bucket.process_rankings =
+                                Some(rankings.remove(&bucket.start_millis).unwrap_or_default());
+                        }
                         let chunk = wire::MetricHistoryChunk {
                             request_id: id.clone(),
                             bucket: Some(bucket),
@@ -719,6 +739,7 @@ fn compact_history_sample(sample: &mut MetricBatch, fields: wire::MetricHistoryF
         wire::MetricHistoryFields::Full => {}
     }
     if let Some(host) = sample.host.as_mut() {
+        host.process_rankings = None;
         host.addresses.clear();
         host.uptime_seconds = None;
         if host.filesystems.len() > 1 {
@@ -904,8 +925,27 @@ mod tests {
             telemetry.push(batch, None);
         }
         telemetry.push(sample(3000, 6.0), None);
+        for (offset, value) in [(1000, 96.0), (2000, 12.0), (3000, 6.0)] {
+            repository
+                .store_process_usage(
+                    "test-boot",
+                    start + offset,
+                    &crate::repository::ProcessUsage {
+                        cpu_available: true,
+                        rows: vec![crate::repository::ProcessReading {
+                            metric: wire::ProcessSort::Cpu,
+                            pid: 42,
+                            started: 1,
+                            name: "worker".into(),
+                            value,
+                        }],
+                        ..Default::default()
+                    },
+                )
+                .await?;
+        }
         let end = start + 30_000;
-        for capable in [false, true] {
+        for (capable, rankings_capable) in [(false, false), (true, false), (true, true)] {
             let gateway = Gateway::default();
             let agent = Uuid::new_v4();
             let (commands, mut incoming) = mpsc::channel(1);
@@ -916,6 +956,9 @@ mod tests {
             ];
             if capable {
                 capabilities.push(Capability::ChartStatistics.into());
+            }
+            if rankings_capable {
+                capabilities.push(Capability::ProcessChartRankings.into());
             }
             gateway.register(
                 agent,
@@ -928,14 +971,21 @@ mod tests {
                 Arc::default(),
             )?;
             assert_eq!(gateway.chart_statistics(agent), capable);
+            assert_eq!(gateway.process_chart_rankings(agent), rankings_capable);
             for (series, fields, key) in [
                 ("cpu", Fields::Host, "cpu"),
                 ("docker_cpu", Fields::Docker, "worker"),
             ] {
-                for statistics in [false, true] {
+                for (statistics, rankings) in [(false, false), (true, false), (true, true)] {
+                    if rankings && fields != Fields::Host {
+                        continue;
+                    }
                     let mut chart = serde_json::json!({"series":series});
                     if statistics {
                         chart["statistics"] = true.into();
+                    }
+                    if rankings {
+                        chart["process_rankings"] = true.into();
                     }
                     let request: MobileRequest<serde_json::Value> =
                         serde_json::from_value(serde_json::json!({
@@ -953,6 +1003,11 @@ mod tests {
                         assert!(incoming.try_recv().is_err());
                         continue;
                     }
+                    if rankings && !rankings_capable {
+                        assert_eq!(history.await.unwrap_err().1, "process_rankings_unavailable");
+                        assert!(incoming.try_recv().is_err());
+                        continue;
+                    }
                     let peer = async {
                         let Some(server_frame::Payload::ReadMetricHistory(query)) =
                             incoming.recv().await.unwrap().unwrap().payload
@@ -960,6 +1015,7 @@ mod tests {
                             panic!("missing read")
                         };
                         assert_eq!(query.statistics, statistics);
+                        assert_eq!(query.process_rankings, rankings);
                         let tail = telemetry.history_tail(&query);
                         let (sender, mut outgoing) = mpsc::channel(4);
                         send_history(repository.clone(), sender, query, tail).await;
@@ -975,6 +1031,16 @@ mod tests {
                     let frames = frames.unwrap();
                     assert_eq!(frames.len(), 1);
                     let frame = &frames[0];
+                    if rankings {
+                        assert_eq!(
+                            frame["process_rankings"]["cpu"],
+                            serde_json::json!([
+                                {"pid":42,"name":"worker","average":38.0,"peak":96.0,"peak_at":start+1000}
+                            ])
+                        );
+                    } else {
+                        assert!(frame.get("process_rankings").is_none());
+                    }
                     if statistics {
                         assert_eq!(
                             frame["statistics"][0],
@@ -1054,6 +1120,7 @@ mod tests {
                 None,
                 Some(Selection {
                     statistics: false,
+                    process_rankings: false,
                     series,
                     gpu_id: None,
                 }),

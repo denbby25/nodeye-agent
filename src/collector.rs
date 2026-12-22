@@ -7,7 +7,10 @@ use std::{
 
 use nodeye_agent::protocol::MetricBatch;
 use prost_types::Timestamp;
-use tokio::time::{self, Instant, MissedTickBehavior};
+use tokio::{
+    sync::watch,
+    time::{self, Instant, MissedTickBehavior},
+};
 
 use crate::{
     config::Config,
@@ -38,10 +41,12 @@ pub(crate) async fn run(
         repository.clone(),
     );
 
+    let (process_rankings, process_snapshot) = watch::channel(None);
     let process_history = tokio::spawn(record_process_usage(
         config.host_proc.clone(),
         telemetry.boot.clone(),
         repository.clone(),
+        process_rankings,
     ));
 
     let mut sequence = 0;
@@ -91,23 +96,32 @@ pub(crate) async fn run(
                     gpus.poll(deadline),
                 );
                 let docker_inventory_available = inventory.is_some();
+                let observed_ms = observed_at.seconds * 1_000 + i64::from(observed_at.nanos) / 1_000_000;
+                let rankings = process_snapshot.borrow().as_ref()
+                    .filter(|(at, _)| observed_ms.abs_diff(*at) < 1_000)
+                    .map(|(_, rankings)| rankings.clone());
                 if pending.len() == MAX_BUFFERED_SAMPLES {
                     pending.pop_front();
                     dropped += 1;
                 }
-                let batch = MetricBatch {
+                let mut batch = MetricBatch {
                     boot_id: telemetry.boot.clone(),
                     sequence,
                     observed_at: Some(observed_at),
                     host: host_metrics.map(|mut metrics| {
                         metrics.temperatures = readings;
                         metrics.gpus = gpu_readings;
+                        metrics.process_rankings = rankings;
                         metrics
                     }),
                     containers,
                     docker_inventory_available,
                 };
                 telemetry.push(batch.clone(), inventory);
+                // Process history already stores the underlying readings.
+                if let Some(host) = &mut batch.host {
+                    host.process_rankings = None;
+                }
                 pending.push_back(batch);
             }
         }
