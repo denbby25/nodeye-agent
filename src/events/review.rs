@@ -2,9 +2,29 @@ use nodeye_agent::protocol::ServerEvents;
 use std::{path::Path, time::Duration};
 use tokio::{fs, process::Command};
 
+// Only cache the SSH settings, never log rows or event counters. A busy
+// dashboard should not start a new sshd process on each event batch.
+#[derive(Default)]
+pub(super) struct SshCache(tokio::sync::Mutex<Option<(tokio::time::Instant, ServerEvents)>>);
+
+impl SshCache {
+    pub(super) async fn settings(&self, root: &Path) -> ServerEvents {
+        let mut cached = self.0.lock().await;
+        if let Some((time, settings)) = cached.as_ref()
+            && time.elapsed() < Duration::from_secs(60)
+        {
+            return settings.clone();
+        }
+        let mut settings = ServerEvents::default();
+        ssh(root, &mut settings).await;
+        *cached = Some((tokio::time::Instant::now(), settings.clone()));
+        settings
+    }
+}
+
 // Never execute host binaries through a container mount. In Docker only report
 // explicit global directives, including the standard snippet directory.
-pub(super) async fn ssh(root: &Path, page: &mut ServerEvents) {
+async fn ssh(root: &Path, page: &mut ServerEvents) {
     if root == Path::new("/")
         && let Ok(Ok(output)) = tokio::time::timeout(
             Duration::from_secs(2),

@@ -304,6 +304,8 @@ mod tests {
             days: 30,
             collecting: Default::default(),
             files: Default::default(),
+            revision: Default::default(),
+            ssh: Default::default(),
             pending: tokio::sync::watch::channel(None).1,
             ack: tokio::sync::mpsc::channel(1).0,
         })
@@ -354,6 +356,47 @@ mod tests {
             true,
         );
         assert!(!record.row.message.contains("confidential"));
+    }
+
+    #[tokio::test]
+    async fn revision_tracks_rows_and_counts_but_not_cursor_only_changes() -> Result<(), Error> {
+        let temp = tempfile::tempdir()?;
+        let events = fixture(temp.path()).await?;
+        let initial = events.revision();
+        events.save("journal", "start", vec![]).await?;
+        assert_eq!(initial, events.revision());
+        let time = now();
+        let attempt = || {
+            entry(
+                time,
+                "sshd",
+                "Failed password for root from 192.0.2.1",
+                None,
+                true,
+            )
+        };
+        events.save("journal", "first", vec![attempt()]).await?;
+        let first = events.revision();
+        assert_ne!(initial, first);
+        events
+            .save("auth.log", "duplicate", vec![attempt()])
+            .await?;
+        assert_eq!(first, events.revision());
+        events.save("journal", "second", vec![attempt()]).await?;
+        let second = events.revision();
+        assert_ne!(first, second);
+        let page = events.read(Default::default()).await?;
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.failed_logins, 2);
+        events.files.store(true, Ordering::Relaxed);
+        assert_ne!(second, events.revision());
+        let before = events.revision();
+        sqlx::query("UPDATE event SET observed=1")
+            .execute(&events.db)
+            .await?;
+        events.prune().await?;
+        assert_ne!(before, events.revision());
+        Ok(())
     }
 
     #[tokio::test]
