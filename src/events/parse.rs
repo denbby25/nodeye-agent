@@ -63,6 +63,9 @@ fn category(service: &str, text: &str) -> &'static str {
     if service.starts_with("sshd") && text.starts_with("pam_") {
         return "authentication";
     }
+    if service.starts_with("sshd") && text.ends_with("[preauth]") {
+        return "failed_login";
+    }
     if source(&["sshd", "dropbear", "login", "gdm", "lightdm", "sddm"])
         && (text.starts_with("failed ")
             || has(&[

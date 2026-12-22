@@ -37,7 +37,9 @@ For container overrides, add variables under `services.agent.environment` in a l
 
 Collection starts with new records. The agent follows the host system journal with `journalctl` and falls back to readable system logs such as `auth.log`, `secure`, `messages`, and `syslog`. It also reads separate audit, Fail2ban, and package logs when available. Keep the database directory persistent so journal cursors, file offsets, and pending login notifications survive restarts. The Docker image uses the existing read-only host mount.
 
-The review counts failed attempts and distinct IPs seen in block records over the retention window. An IP can remain in that count after its ban expires. SSH checks cover global settings. The native agent tries `sshd -T`. For mounted hosts the agent reads explicit directives and standard configuration snippets. Unresolved settings stay unverified.
+All categories use `event_retention_days` (30 days by default). Failed logins, blocked IPs, authentication, security, firewall, kernel, network, services, containers, scheduled tasks, web, database, mail, and other events each keep up to 100,000 rows. When a category exceeds its limit, the agent removes its oldest rows first. The remaining categories have no row limit.
+
+The review counts failed attempts and distinct blocked IPs over the retention window, including events removed by row limits. Failed attempts expire in one-minute groups. Each IP expires after its last block leaves the window. An IP can remain in that count after its ban expires. SSH checks cover global settings. The native agent tries `sshd -T`. For mounted hosts the agent reads explicit directives and standard configuration snippets. Unresolved settings stay unverified.
 
 Successful login notifications use OpenSSH and Dropbear authentication records and recognized console or desktop login sessions. Routine cron, sudo, and service sessions do not trigger them. An automated client using a real SSH account can produce the same authentication record as a person.
 

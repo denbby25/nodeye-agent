@@ -294,6 +294,7 @@ fn file_entry(name: &str, line: &str, zone: Tz) -> Entry {
 mod tests {
     use super::*;
     use nodeye_agent::protocol::ReadServerEvents;
+    use std::os::unix::fs::PermissionsExt;
     use tokio::io::AsyncWriteExt;
 
     async fn fixture(root: &std::path::Path) -> Result<Events, Error> {
@@ -400,6 +401,215 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upgrade_trims_existing_history_then_replaces_oldest_at_capacity() -> Result<(), Error>
+    {
+        let temp = tempfile::tempdir()?;
+        let db = sqlx::SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(temp.path().join("events.sqlite"))
+                .create_if_missing(true),
+        )
+        .await?;
+        sqlx::migrate!("./event-migrations").run_to(1, &db).await?;
+        let at = now();
+        sqlx::query(
+            "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<101001)
+             INSERT INTO event(observed,category,level,service,message,ip,fingerprint,source)
+             SELECT ?, 'other','info','app',n,'',n,'journal' FROM seq",
+        )
+        .bind(at)
+        .execute(&db)
+        .await?;
+        db.close().await;
+        let events = fixture(temp.path()).await?;
+        let history = "SELECT count(*),min(id),max(id) FROM event WHERE category='other'";
+        assert_eq!(
+            sqlx::query_as::<_, (i64, i64, i64)>(history)
+                .fetch_one(&events.db)
+                .await?,
+            (100_000, 1002, 101_001)
+        );
+        let latest = || entry(at, "app", "latest", None, true);
+        events
+            .save("journal", "next", vec![latest(), latest()])
+            .await?;
+        assert_eq!(
+            sqlx::query_as::<_, (i64, i64, i64)>(history)
+                .fetch_one(&events.db)
+                .await?,
+            (100_000, 1003, 101_002)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn limits_are_independent_and_evict_in_history_order() -> Result<(), Error> {
+        let temp = tempfile::tempdir()?;
+        let events = fixture(temp.path()).await?;
+        let categories = sqlx::query_scalar::<_, String>(
+            "SELECT category FROM event_limit WHERE max_rows=100000 ORDER BY category",
+        )
+        .fetch_all(&events.db)
+        .await?;
+        assert_eq!(
+            categories,
+            [
+                "authentication",
+                "blocked_ip",
+                "containers",
+                "database",
+                "failed_login",
+                "firewall",
+                "kernel",
+                "mail",
+                "network",
+                "other",
+                "scheduled",
+                "security",
+                "services",
+                "web",
+            ]
+        );
+        sqlx::query("UPDATE event_limit SET max_rows=2")
+            .execute(&events.db)
+            .await?;
+        let at = now();
+        for service in ["myapp", "kernel", "sudo"] {
+            let batch = [
+                ("first", at),
+                ("second", at),
+                ("late", at - 1),
+                ("third", at),
+            ]
+            .map(|(message, time)| entry(time, service, message, None, true));
+            events.save("journal", service, batch.into()).await?;
+        }
+        for category in ["kernel", "other", "privilege"] {
+            let page = events
+                .read(ReadServerEvents {
+                    category: category.into(),
+                    ..Default::default()
+                })
+                .await?;
+            let messages: Vec<_> = page.rows.iter().map(|r| r.message.as_str()).collect();
+            if category == "privilege" {
+                assert_eq!(messages, ["third", "second", "first", "late"]);
+            } else {
+                assert_eq!(messages, ["third", "second"]);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn security_totals_survive_eviction_and_expire_by_age() -> Result<(), Error> {
+        let temp = tempfile::tempdir()?;
+        let mut events = fixture(temp.path()).await?;
+        sqlx::query("UPDATE event_limit SET max_rows=1")
+            .execute(&events.db)
+            .await?;
+        let at = now() - 2 * 86_400_000;
+        let old = at - 29 * 86_400_000;
+        let failed = |time| {
+            entry(
+                time,
+                "sshd",
+                "Failed password for root from 192.0.2.1",
+                None,
+                true,
+            )
+        };
+        let blocked = |time, n| {
+            entry(
+                time,
+                "kernel",
+                &format!("[UFW BLOCK] SRC=192.0.2.{n}"),
+                None,
+                true,
+            )
+        };
+        events.days = 32;
+        events
+            .save(
+                "journal",
+                "old",
+                vec![failed(old), failed(old), blocked(old, 1), blocked(old, 2)],
+            )
+            .await?;
+        events
+            .save("auth.log", "duplicate", vec![failed(old)])
+            .await?;
+        events
+            .save(
+                "journal",
+                "new",
+                vec![failed(at), blocked(at, 2), blocked(old + 60_000, 2)],
+            )
+            .await?;
+        let page = events.read(Default::default()).await?;
+        assert_eq!(page.rows.len(), 2);
+        assert_eq!((page.failed_logins, page.blocked_ips), (3, 2));
+        events.db.close().await;
+        let mut events = fixture(temp.path()).await?;
+        let page = events.read(Default::default()).await?;
+        assert_eq!((page.failed_logins, page.blocked_ips), (1, 1));
+        let before = events.revision();
+        events.prune().await?;
+        assert_ne!(events.revision(), before);
+        let page = events.read(Default::default()).await?;
+        assert_eq!((page.failed_logins, page.blocked_ips), (1, 1));
+        events.days = 1;
+        events.prune().await?;
+        let page = events.read(Default::default()).await?;
+        assert_eq!((page.failed_logins, page.blocked_ips), (0, 0));
+        let totals = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT failed_logins,blocked_ips FROM security_totals",
+        )
+        .fetch_one(&events.db)
+        .await?;
+        assert_eq!(totals, (0, 0));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cursor_failure_rolls_back_eviction_and_security_totals() -> Result<(), Error> {
+        let temp = tempfile::tempdir()?;
+        let events = fixture(temp.path()).await?;
+        sqlx::query("UPDATE event_limit SET max_rows=1")
+            .execute(&events.db)
+            .await?;
+        let failed = |user| {
+            entry(
+                now(),
+                "sshd",
+                &format!("Failed password for {user}"),
+                None,
+                true,
+            )
+        };
+        events
+            .save("journal", "first", vec![failed("alice")])
+            .await?;
+        let before = events.revision();
+        sqlx::query("CREATE TRIGGER fail_position BEFORE INSERT ON position BEGIN SELECT RAISE(ABORT,'test'); END")
+            .execute(&events.db).await?;
+        let block = entry(now(), "kernel", "[UFW BLOCK] SRC=192.0.2.1", None, true);
+        assert!(
+            events
+                .save("journal", "next", vec![failed("bob"), block])
+                .await
+                .is_err()
+        );
+        assert_eq!(events.position("journal").await?.as_deref(), Some("first"));
+        assert_eq!(events.revision(), before);
+        let page = events.read(Default::default()).await?;
+        assert_eq!(page.rows.len(), 1);
+        assert!(page.rows[0].message.contains("alice"));
+        assert_eq!((page.failed_logins, page.blocked_ips), (1, 0));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn resumes_sources_aggregates_failures_and_queues_only_logins() -> Result<(), Error> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
@@ -425,6 +635,8 @@ mod tests {
             format!("sshd[7]: {login}"),
             "sshd: Failed password for root from 192.0.2.3 port 123".into(),
             "sshd: Failed password for root from 192.0.2.3 port 456".into(),
+            "sshd-session: Connection closed by invalid user test 192.0.2.4 port 789 [preauth]"
+                .into(),
             "CRON: pam_unix(cron:session): session opened for user root".into(),
             "kernel: [UFW BLOCK] IN=eth0 SRC=192.0.2.3".into(),
         ] {
@@ -435,8 +647,8 @@ mod tests {
         events.tail("auth.log").await?;
         events.tail("auth.log").await?;
         let page = events.read(Default::default()).await?;
-        assert_eq!(page.rows.len(), 4);
-        assert_eq!(page.failed_logins, 2);
+        assert_eq!(page.rows.len(), 5);
+        assert_eq!(page.failed_logins, 3);
         assert_eq!(page.last_login_ip, "2001:db8::1");
         assert_eq!(page.blocked_ips, 1);
         let page = events
@@ -448,6 +660,16 @@ mod tests {
             .await?;
         assert_eq!(page.rows.len(), 1);
         assert_eq!(page.rows[0].occurrences, 2);
+        let page = events
+            .read(ReadServerEvents {
+                category: "failed_login".into(),
+                search: "preauth".into(),
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0].level, "error");
+        assert_eq!(page.rows[0].ip, "192.0.2.4");
         assert_eq!(
             sqlx::query_scalar::<_, String>(
                 "SELECT login_user FROM event WHERE pending IS NOT NULL"
@@ -486,10 +708,21 @@ mod tests {
         fs::create_dir_all(root.join("etc/ssh/sshd_config.d")).await?;
         fs::write(
             root.join("etc/ssh/sshd_config.d/01.conf"),
-            "PasswordAuthentication no\n",
+            "PasswordAuthentication no\nMaxAuthTries 3\nChallengeResponseAuthentication no\nMatch User test\nPubkeyAuthentication no\n",
         )
         .await?;
-        fs::write(root.join("etc/ssh/sshd_config"),"Include /etc/ssh/sshd_config.d/*.conf\nPasswordAuthentication yes\nPermitRootLogin prohibit-password\nPubkeyAuthentication yes\nMatch User test\nPermitEmptyPasswords yes").await?;
+        fs::write(root.join("etc/ssh/sshd_config"),"Include /etc/ssh/sshd_config.d/*.conf\nPasswordAuthentication yes\nPermitRootLogin prohibit-password\nPubkeyAuthentication yes\nStrictModes yes\nKbdInteractiveAuthentication yes\nMatch User test\nPermitEmptyPasswords yes").await?;
+        fs::set_permissions(
+            root.join("etc/ssh/sshd_config"),
+            std::fs::Permissions::from_mode(0o666),
+        )
+        .await?;
+        fs::write(root.join("etc/ssh/ssh_host_ed25519_key"), "").await?;
+        fs::set_permissions(
+            root.join("etc/ssh/ssh_host_ed25519_key"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .await?;
         let events = fixture(root).await?;
         let at = now();
         events
@@ -507,6 +740,15 @@ mod tests {
         assert_eq!(page.root_disabled, Some(false));
         assert_eq!(page.keys_enabled, Some(true));
         assert_eq!(page.empty_passwords_disabled, None);
+        assert_eq!(page.ssh_hardening.get("config_protected"), Some(&false));
+        assert_eq!(page.ssh_hardening.get("host_keys_protected"), Some(&false));
+        assert_eq!(page.ssh_hardening.get("strictmodes"), Some(&true));
+        assert_eq!(page.ssh_hardening.get("maxauthtries"), Some(&true));
+        assert_eq!(
+            page.ssh_hardening.get("kbdinteractiveauthentication"),
+            Some(&true)
+        );
+        assert!(!page.ssh_hardening.contains_key("permittunnel"));
         let last = page.rows.last().unwrap();
         let page = events
             .read(ReadServerEvents {
