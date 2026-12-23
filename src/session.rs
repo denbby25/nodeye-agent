@@ -1,4 +1,3 @@
-mod process_io;
 pub(crate) mod processes;
 mod telemetry;
 
