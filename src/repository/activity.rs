@@ -650,28 +650,20 @@ mod tests {
             assert_eq!(preloaded.len(), 2);
             for bucket in [start, start + step] {
                 let cached = &preloaded[&bucket].rows;
-                assert_eq!(cached.len(), if bucket == start { 25 } else { 23 });
-                for by_peak in [false, true] {
-                    let Reply::ProcessPeaks(expected) = repository
-                        .process_statistics(&ReadProcessPeaks {
-                            metric: metric.into(),
-                            start_millis: bucket,
-                            end_millis: bucket + step,
-                            by_peak,
-                            statistics: true,
-                        })
-                        .await?
-                    else {
-                        panic!("expected process statistics");
-                    };
-                    assert!(
-                        expected
-                            .rows
-                            .iter()
-                            .take(PROCESS_CHART_LIMIT)
-                            .all(|row| cached.contains(row))
-                    );
-                }
+                assert_eq!(cached.len(), PROCESS_CHART_LIMIT);
+                let Reply::ProcessPeaks(expected) = repository
+                    .process_statistics(&ReadProcessPeaks {
+                        metric: metric.into(),
+                        start_millis: bucket,
+                        end_millis: bucket + step,
+                        by_peak: true,
+                        statistics: true,
+                    })
+                    .await?
+                else {
+                    panic!("expected process statistics");
+                };
+                assert_eq!(cached, &expected.rows);
             }
         }
 

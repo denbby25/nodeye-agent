@@ -3,7 +3,9 @@ use nodeye_agent::protocol::{
     MetricBatch, MetricBucket, MetricStatistic, NetworkMetrics, ProcessPeak, ProcessPeaks,
     ProcessSort,
 };
-use nodeye_monitoring::charts::{PROCESS_CHART_LIMIT, Series, bandwidth_interface_name};
+use nodeye_monitoring::charts::{
+    PROCESS_CHART_LIMIT, Series, bandwidth_interface_name, limit_docker_statistics,
+};
 use prost::Message;
 use sqlx::SqliteConnection;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -356,6 +358,7 @@ impl Repository {
         end: i64,
         step: i64,
         tail: &BTreeMap<i64, MetricBatch>,
+        limit_chart_rows: bool,
     ) -> Result<Vec<MetricBucket>, sqlx::Error> {
         let (mut buckets, last_stored) = self.chart_pages(series as i32, start, end, step).await?;
         let slot = |time: i64| start + ((time - start) / step) * step;
@@ -378,7 +381,19 @@ impl Repository {
             .filter(|(_, b)| !b.rows.is_empty())
             .map(|(start, b)| {
                 let mut bucket = b.finish(start);
-                bucket.rows.truncate(500);
+                if limit_chart_rows
+                    && matches!(
+                        series,
+                        Series::DockerCpu
+                            | Series::DockerMemory
+                            | Series::DockerNetwork
+                            | Series::DockerDiskIo
+                    )
+                {
+                    limit_docker_statistics(&mut bucket.rows);
+                } else {
+                    bucket.rows.truncate(500);
+                }
                 bucket
             })
             .collect())
@@ -395,6 +410,64 @@ mod tests {
         path::Path,
         time::{Duration, SystemTime},
     };
+
+    #[tokio::test]
+    async fn docker_statistics_send_only_the_top_twenty_for_each_series()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repo = Repository::open(Path::new(":memory:"), 30).await?;
+        let start = crate::repository::now_millis() / SHORT * SHORT - SHORT;
+        let batch = MetricBatch {
+            observed_at: Some(
+                (SystemTime::UNIX_EPOCH + Duration::from_millis((start + 1000) as u64)).into(),
+            ),
+            containers: (0..40)
+                .map(|i| ContainerMetrics {
+                    docker_id: format!("container-{i:02}"),
+                    host_cpu_percent: Some(f64::from(i)),
+                    memory: Some(MemoryMetrics {
+                        used_bytes: 40 - i as u64,
+                        capacity_bytes: 100,
+                    }),
+                    network: Some(NetworkMetrics {
+                        interfaces: vec![InterfaceMetrics {
+                            receive_bytes_per_second: Some(f64::from(i)),
+                            ..Default::default()
+                        }],
+                    }),
+                    disk_io: Some(DiskRates {
+                        read_bytes_per_second: f64::from(40 - i),
+                        write_bytes_per_second: 0.0,
+                    }),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        repo.store(&VecDeque::from([batch])).await?;
+        for (series, first, last) in [
+            (Series::DockerCpu, "container-20", "container-39"),
+            (Series::DockerMemory, "container-00", "container-19"),
+            (Series::DockerNetwork, "container-20", "container-39"),
+            (Series::DockerDiskIo, "container-00", "container-19"),
+        ] {
+            let buckets = repo
+                .statistics(series, start, start + SHORT, SHORT, &BTreeMap::new(), true)
+                .await?;
+            assert_eq!(buckets.len(), 1);
+            let rows = &buckets[0].rows;
+            assert_eq!(rows.len(), nodeye_monitoring::charts::DOCKER_CHART_LIMIT);
+            assert_eq!(rows[0].id, first);
+            assert_eq!(rows[19].id, last);
+            assert!(rows.iter().all(|row| row.count == 1
+                && row.sum == row.peak
+                && row.peak_at_millis == start + 1000));
+            let unranked = repo
+                .statistics(series, start, start + SHORT, SHORT, &BTreeMap::new(), false)
+                .await?;
+            assert_eq!(unranked[0].rows.len(), 40);
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn all_ranges_use_stored_process_peaks_for_every_chart_point()
@@ -528,7 +601,14 @@ mod tests {
             (Series::DockerDiskIo, "app", 61.0, 28.0, start + LONG),
         ] {
             let buckets = repo
-                .statistics(series, start, start + 2 * LONG, 2 * LONG, &BTreeMap::new())
+                .statistics(
+                    series,
+                    start,
+                    start + 2 * LONG,
+                    2 * LONG,
+                    &BTreeMap::new(),
+                    false,
+                )
                 .await?;
             assert_eq!(buckets.len(), 1);
             let row = buckets[0].rows.iter().find(|row| row.id == id).unwrap();

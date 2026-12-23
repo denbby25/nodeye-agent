@@ -819,7 +819,8 @@ fn container_metrics(
             .map(|network| network.metrics(previous.and_then(|old| old.network.as_ref()))),
         block_io: block_io.map(|(counters, _)| counters),
         disk_io,
-        observed_at: stats.read.and_then(|value| value.parse().ok()),
+        // Both gateways use the enclosing metric batch's timestamp.
+        observed_at: None,
     };
     (
         metrics,
