@@ -1,6 +1,9 @@
-use super::{Repository, timestamp_millis};
-use nodeye_agent::protocol::{MetricBatch, MetricBucket, MetricStatistic, NetworkMetrics};
-use nodeye_monitoring::charts::{Series, bandwidth_interface_name};
+use super::{ProcessUsage, Repository, timestamp_millis};
+use nodeye_agent::protocol::{
+    MetricBatch, MetricBucket, MetricStatistic, NetworkMetrics, ProcessPeak, ProcessPeaks,
+    ProcessSort,
+};
+use nodeye_monitoring::charts::{PROCESS_CHART_LIMIT, Series, bandwidth_interface_name};
 use prost::Message;
 use sqlx::SqliteConnection;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -9,8 +12,9 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 // summaries for the interiors of long intervals, retaining exact edges.
 const SHORT: i64 = 30_000;
 const LONG: i64 = 360_000;
+const SAMPLE_COUNT: &str = "";
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Bucket {
     rows: HashMap<String, MetricStatistic>,
     last: i64,
@@ -165,6 +169,47 @@ pub(super) async fn store(
             }
         });
     }
+    store_pages(conn, pages).await
+}
+
+// Positive series IDs belong to the wire protocol. Keep per-process summaries
+// in separate local series so ordinary metric requests never load them.
+fn process_series(series: Series) -> i32 {
+    -(series as i32)
+}
+
+pub(super) async fn store_processes(
+    conn: &mut SqliteConnection,
+    boot: &str,
+    time: i64,
+    usage: &ProcessUsage,
+) -> Result<(), sqlx::Error> {
+    let mut pages = BTreeMap::new();
+    for (metric, series, available) in [
+        (ProcessSort::Cpu, Series::Cpu, usage.cpu_available),
+        (ProcessSort::Memory, Series::Memory, usage.memory_available),
+    ] {
+        if !available {
+            continue;
+        }
+        let mut page = Bucket::default();
+        // Count valid samples even when a process was idle or absent.
+        page.add(SAMPLE_COUNT, None, Some(0.0), time);
+        for row in usage.rows.iter().filter(|row| row.metric == metric) {
+            let id = format!("{:010}:{boot}:{:020}", row.pid, row.started);
+            page.add(&id, Some(&row.name), Some(row.value), time);
+        }
+        let key = |width| (process_series(series), width, time - time % width);
+        pages.insert(key(SHORT), page.clone());
+        pages.insert(key(LONG), page);
+    }
+    store_pages(conn, pages).await
+}
+
+async fn store_pages(
+    conn: &mut SqliteConnection,
+    pages: BTreeMap<(i32, i64, i64), Bucket>,
+) -> Result<(), sqlx::Error> {
     for ((series, width, start), mut page) in pages {
         if page.rows.is_empty() {
             continue;
@@ -200,16 +245,14 @@ fn decode(data: Vec<u8>) -> Result<MetricBucket, sqlx::Error> {
 }
 
 impl Repository {
-    pub(crate) async fn statistics(
+    async fn chart_pages(
         &self,
-        series: Series,
+        series: i32,
         start: i64,
         end: i64,
         step: i64,
-        tail: &BTreeMap<i64, MetricBatch>,
-    ) -> Result<Vec<MetricBucket>, sqlx::Error> {
+    ) -> Result<(BTreeMap<i64, Bucket>, i64), sqlx::Error> {
         let mut buckets = BTreeMap::<i64, Bucket>::new();
-        let slot = |time: i64| start + ((time - start) / step) * step;
         let mut last_stored = 0;
         // Bound each read and release SQLite before combining the payloads.
         let mut from = start;
@@ -225,7 +268,7 @@ impl Repository {
                  UNION ALL SELECT last_ms, bucket FROM chart_statistics
                  WHERE series=?1 AND width_ms=?2 AND start_ms>=?6 AND start_ms<?7",
             )
-            .bind(series as i32)
+            .bind(series)
             .bind(SHORT)
             .bind(LONG)
             .bind(from)
@@ -240,6 +283,82 @@ impl Repository {
             }
             from = to;
         }
+        Ok((buckets, last_stored))
+    }
+
+    pub(crate) async fn process_chart_rankings(
+        &self,
+        series: Series,
+        start: i64,
+        end: i64,
+        step: i64,
+    ) -> Result<BTreeMap<i64, ProcessPeaks>, sqlx::Error> {
+        let id = process_series(series);
+        // Older installations have only raw process spans before the first summary.
+        let first: Option<i64> = sqlx::query_scalar(
+            "SELECT min(start_ms) FROM chart_statistics WHERE series=? AND width_ms=?",
+        )
+        .bind(id)
+        .bind(SHORT)
+        .fetch_one(&self.pool)
+        .await?;
+        let Some(first) = first.filter(|_| start % SHORT == 0 && step % SHORT == 0) else {
+            return self.raw_process_rankings(series, start, end, step).await;
+        };
+        let mut rankings = BTreeMap::new();
+        let (pages, _) = self.chart_pages(id, start, end, step).await?;
+        for (time, mut page) in pages {
+            let Some(samples) = page.rows.remove(SAMPLE_COUNT) else {
+                continue;
+            };
+            let mut readings: Vec<_> = page.rows.into_values().collect();
+            readings
+                .sort_unstable_by(|a, b| b.peak.total_cmp(&a.peak).then_with(|| a.id.cmp(&b.id)));
+            let rows = readings
+                .into_iter()
+                .take(PROCESS_CHART_LIMIT)
+                .filter_map(|row| {
+                    let (pid, _) = row.id.split_once(':')?;
+                    Some(ProcessPeak {
+                        pid: pid.parse().ok()?,
+                        name: row.name?,
+                        value: row.sum / f64::from(samples.count),
+                        peak: Some(row.peak),
+                        peak_at_millis: Some(row.peak_at_millis),
+                    })
+                })
+                .collect::<Vec<_>>();
+            rankings.insert(time, ProcessPeaks { rows });
+        }
+        if start < first
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM process_usage_snapshot
+             WHERE observed_at_millis>=? AND observed_at_millis<?)",
+            )
+            .bind(start)
+            .bind(first.min(end))
+            .fetch_one(&self.pool)
+            .await?
+        {
+            let until = (start + (first - start + step - 1) / step * step).min(end);
+            rankings.extend(
+                self.raw_process_rankings(series, start, until, step)
+                    .await?,
+            );
+        }
+        Ok(rankings)
+    }
+
+    pub(crate) async fn statistics(
+        &self,
+        series: Series,
+        start: i64,
+        end: i64,
+        step: i64,
+        tail: &BTreeMap<i64, MetricBatch>,
+    ) -> Result<Vec<MetricBucket>, sqlx::Error> {
+        let (mut buckets, last_stored) = self.chart_pages(series as i32, start, end, step).await?;
+        let slot = |time: i64| start + ((time - start) / step) * step;
         // The replay buffer overlaps persisted history. Include only fresh samples.
         for (&time, batch) in tail.range(start..end) {
             if time <= last_stored {
@@ -276,6 +395,70 @@ mod tests {
         path::Path,
         time::{Duration, SystemTime},
     };
+
+    #[tokio::test]
+    async fn all_ranges_use_stored_process_peaks_for_every_chart_point()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::super::ProcessReading;
+        use nodeye_monitoring::charts::Range;
+
+        let repo = Repository::open(Path::new(":memory:"), 31).await?;
+        let end = crate::repository::now_millis() / SHORT * SHORT;
+        let now = chrono::DateTime::from_timestamp_millis(end).unwrap();
+        let windows = [
+            Range::Hour,
+            Range::HalfDay,
+            Range::Day,
+            Range::Week,
+            Range::Month,
+        ]
+        .map(|range| range.window(now));
+        let mut times = std::collections::BTreeSet::new();
+        for window in &windows {
+            times.extend((window.start..end).step_by(window.step as usize * 1000));
+        }
+        for time in times {
+            for (offset, value) in [(1000, 3.0), (2000, 1.0)] {
+                let mut usage = ProcessUsage {
+                    cpu_available: true,
+                    memory_available: true,
+                    ..Default::default()
+                };
+                for metric in [ProcessSort::Cpu, ProcessSort::Memory] {
+                    usage.rows.extend((1..=8).map(|pid| ProcessReading {
+                        metric,
+                        pid,
+                        started: 1,
+                        name: format!("worker-{pid}"),
+                        value: value * f64::from(pid),
+                    }));
+                }
+                repo.store_process_usage("boot", time + offset, &usage)
+                    .await?;
+            }
+        }
+        // No raw process reads should be needed, even for the widest interval.
+        sqlx::query("DROP TABLE process_usage_span")
+            .execute(&repo.pool)
+            .await?;
+        for window in windows {
+            for series in [Series::Cpu, Series::Memory] {
+                let step = i64::from(window.step) * 1000;
+                let points = repo
+                    .process_chart_rankings(series, window.start, end, step)
+                    .await?;
+                assert_eq!(points.len(), 120);
+                for (start, rows) in points {
+                    assert_eq!(rows.rows.len(), 8);
+                    let first = &rows.rows[0];
+                    assert_eq!(first.value, 16.0);
+                    assert_eq!(first.peak, Some(24.0));
+                    assert_eq!(first.peak_at_millis, Some(start + 1000));
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn merges_edges_and_interior_without_summing_independent_peaks()

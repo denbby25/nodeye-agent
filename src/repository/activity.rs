@@ -66,8 +66,8 @@ impl ProcessUsage {
 }
 
 impl Repository {
-    /// Return the union of the top processes by average and peak for each chart interval.
-    pub(crate) async fn process_chart_rankings(
+    /// Read intervals collected before per-process chart summaries were available.
+    pub(super) async fn raw_process_rankings(
         &self,
         series: Series,
         start: i64,
@@ -96,14 +96,13 @@ impl Repository {
                 WHERE samples > 0 AND metric = ?1 AND last_slot >= first AND first_slot <= last
                 GROUP BY bucket, boot_id, pid, started
              ), positions AS (
-                SELECT *, row_number() OVER (PARTITION BY bucket ORDER BY average DESC, pid, boot_id, started) AS average_rank,
-                          row_number() OVER (PARTITION BY bucket ORDER BY peak DESC, pid, boot_id, started) AS peak_rank
+                SELECT *, row_number() OVER (PARTITION BY bucket ORDER BY peak DESC, pid, boot_id, started) AS peak_rank
                 FROM ranked
              )
              SELECT bucket, pid, name, average, peak, observed_at_millis
              FROM positions JOIN process_usage_snapshot ON slot = peak_slot
-             WHERE average_rank <= ?7 OR peak_rank <= ?7
-             ORDER BY bucket, pid, boot_id, started";
+             WHERE peak_rank <= ?7
+             ORDER BY bucket, peak_rank";
         // Keep optional ranking reads short so the shared SQLite connection can
         // return to one-second sampling. The task removes the progress handler
         // even if the history transfer stops waiting for its reply.
@@ -162,6 +161,8 @@ impl Repository {
         if inserted.rows_affected() == 0 {
             return tx.commit().await;
         }
+
+        super::statistics::store_processes(&mut tx, boot, observed_at, usage).await?;
 
         // Extend unchanged readings across adjacent slots to keep stable processes compact.
         for batch in usage.rows.chunks(1_000) {
@@ -406,7 +407,7 @@ mod tests {
         let usage = ProcessUsage {
             cpu_available: true,
             memory_available: false,
-            rows: (1..=8)
+            rows: (1..=PROCESS_CHART_LIMIT as u32 + 1)
                 .map(|pid| ProcessReading {
                     metric: ProcessSort::Cpu,
                     pid,
@@ -419,10 +420,9 @@ mod tests {
         let rankings = usage.chart_rankings(30_000);
         assert!(rankings.memory.is_none());
         let rows = rankings.cpu.unwrap().rows;
-        assert_eq!(
-            rows.iter().map(|row| row.pid).collect::<Vec<_>>(),
-            [8, 7, 6]
-        );
+        assert_eq!(rows.len(), PROCESS_CHART_LIMIT);
+        assert_eq!(rows.first().unwrap().pid, PROCESS_CHART_LIMIT as u32 + 1);
+        assert_eq!(rows.last().unwrap().pid, 2);
         assert!(
             rows.iter()
                 .all(|row| row.peak == Some(row.value) && row.peak_at_millis == Some(30_000))
@@ -597,7 +597,7 @@ mod tests {
             assert_eq!(preloaded.len(), 2);
             for bucket in [start, start + step] {
                 let cached = &preloaded[&bucket].rows;
-                assert!(cached.len() <= PROCESS_CHART_LIMIT * 2);
+                assert_eq!(cached.len(), if bucket == start { 25 } else { 23 });
                 for by_peak in [false, true] {
                     let Reply::ProcessPeaks(expected) = repository
                         .process_statistics(&ReadProcessPeaks {
