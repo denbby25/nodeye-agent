@@ -22,7 +22,10 @@ use nodeye_agent::protocol::{
     self as wire, AgentFrame, AgentHello, Capability, Heartbeat, MetricBatch, agent_frame::Payload,
     agent_gateway_client::AgentGatewayClient, server_frame,
 };
-use nodeye_monitoring::charts::{MAX_PARALLEL_DOCKER_HISTORY_READS, MAX_PARALLEL_HISTORY_READS};
+use nodeye_monitoring::charts::{
+    MAX_PARALLEL_DOCKER_HISTORY_READS, MAX_PARALLEL_HISTORY_READS, bandwidth_interface_name,
+    limit_docker_history,
+};
 use prost::Message;
 use prost_types::Timestamp;
 use tokio::{sync::mpsc, time};
@@ -622,7 +625,7 @@ async fn send_history(
                 let end = start + (request.end_millis - start).min(step * HISTORY_READ_BUCKETS);
                 if request.statistics {
                     let buckets = repository
-                        .statistics(series, start, end, step, &samples)
+                        .statistics(series, start, end, step, &samples, request.limit_chart_rows)
                         .await
                         .map_err(|error| {
                             log::warn!("Metric statistics request {id} failed: {error}")
@@ -681,7 +684,7 @@ async fn send_history(
                 }
                 for mut sample in page.into_values() {
                     series.retain(&mut sample, request.gpu_id.as_deref());
-                    compact_history_sample(&mut sample, fields);
+                    compact_history_sample(&mut sample, fields, request.limit_chart_rows);
                     let chunk = wire::MetricHistoryChunk {
                         request_id: id.clone(),
                         sample: Some(sample),
@@ -730,11 +733,18 @@ async fn send_history(
 }
 
 // Stored samples also serve live telemetry. History only needs fields used by chart frames.
-fn compact_history_sample(sample: &mut MetricBatch, fields: wire::MetricHistoryFields) {
+fn compact_history_sample(
+    sample: &mut MetricBatch,
+    fields: wire::MetricHistoryFields,
+    limit_chart_rows: bool,
+) {
     sample.boot_id.clear();
     sample.sequence = 0;
     match fields {
-        wire::MetricHistoryFields::Host => sample.containers.clear(),
+        wire::MetricHistoryFields::Host => {
+            sample.containers.clear();
+            sample.docker_inventory_available = false;
+        }
         wire::MetricHistoryFields::Docker => sample.host = None,
         wire::MetricHistoryFields::Full => {}
     }
@@ -742,7 +752,9 @@ fn compact_history_sample(sample: &mut MetricBatch, fields: wire::MetricHistoryF
         host.process_rankings = None;
         host.addresses.clear();
         host.uptime_seconds = None;
-        if host.filesystems.len() > 1 {
+        if fields == wire::MetricHistoryFields::Host {
+            host.filesystems.clear();
+        } else if host.filesystems.len() > 1 {
             let mut found_root = false;
             host.filesystems.retain(|disk| {
                 let first_root = disk.path == "/" && !found_root;
@@ -751,6 +763,12 @@ fn compact_history_sample(sample: &mut MetricBatch, fields: wire::MetricHistoryF
             });
         }
         if let Some(network) = host.network.as_mut() {
+            if fields == wire::MetricHistoryFields::Host {
+                network
+                    .interfaces
+                    .retain(|link| bandwidth_interface_name(&link.name));
+                compact_chart_rates(network);
+            }
             for link in &mut network.interfaces {
                 link.received_bytes = 0;
                 link.transmitted_bytes = 0;
@@ -758,14 +776,24 @@ fn compact_history_sample(sample: &mut MetricBatch, fields: wire::MetricHistoryF
             }
         }
     }
-    sample.containers.truncate(500);
+    if fields == wire::MetricHistoryFields::Docker && limit_chart_rows {
+        limit_docker_history(sample);
+    } else {
+        sample.containers.truncate(500);
+    }
     for container in &mut sample.containers {
         container.observed_at = None;
         container.block_io = None;
+        if fields == wire::MetricHistoryFields::Docker && container.host_cpu_percent.is_some() {
+            container.cpu_percent = None;
+        }
         if let Some(memory) = container.memory.as_mut() {
             memory.capacity_bytes = 0;
         }
         if let Some(network) = container.network.as_mut() {
+            if fields == wire::MetricHistoryFields::Docker {
+                compact_chart_rates(network);
+            }
             for link in &mut network.interfaces {
                 link.name.clear();
                 link.received_bytes = 0;
@@ -773,6 +801,30 @@ fn compact_history_sample(sample: &mut MetricBatch, fields: wire::MetricHistoryF
                 link.link_bits_per_second = None;
             }
         }
+    }
+}
+
+// Scoped charts consume only summed byte rates. Keep missing directions absent.
+fn compact_chart_rates(network: &mut wire::NetworkMetrics) {
+    let receive = network
+        .interfaces
+        .iter()
+        .filter_map(|link| link.receive_bytes_per_second)
+        .filter(|value| value.is_finite())
+        .reduce(|a, b| a + b);
+    let transmit = network
+        .interfaces
+        .iter()
+        .filter_map(|link| link.transmit_bytes_per_second)
+        .filter(|value| value.is_finite())
+        .reduce(|a, b| a + b);
+    network.interfaces.clear();
+    if receive.is_some() || transmit.is_some() {
+        network.interfaces.push(wire::InterfaceMetrics {
+            receive_bytes_per_second: receive,
+            transmit_bytes_per_second: transmit,
+            ..Default::default()
+        });
     }
 }
 
@@ -887,16 +939,106 @@ mod tests {
         };
         let full_size = full.encoded_len();
         let mut host = full.clone();
-        compact_history_sample(&mut host, wire::MetricHistoryFields::Host);
+        compact_history_sample(&mut host, wire::MetricHistoryFields::Host, false);
         assert_eq!(host.host, full.host);
         assert!(host.containers.is_empty());
         assert!(host.encoded_len() < full_size / 100);
 
+        let mut web = full.clone();
+        compact_history_sample(&mut web, wire::MetricHistoryFields::Docker, false);
+        assert_eq!(web.containers.len(), 500);
         let mut docker = full;
-        compact_history_sample(&mut docker, wire::MetricHistoryFields::Docker);
+        compact_history_sample(&mut docker, wire::MetricHistoryFields::Docker, true);
         assert!(docker.host.is_none());
-        assert_eq!(docker.containers.len(), 500);
+        assert_eq!(
+            docker.containers.len(),
+            nodeye_monitoring::charts::DOCKER_CHART_LIMIT
+        );
         assert_eq!(docker.containers[0].host_cpu_percent, Some(5.0));
+        assert!(docker.encoded_len() < full_size / 20);
+    }
+
+    #[test]
+    fn scoped_history_compacts_network_rates_without_changing_chart_values() {
+        let network = wire::NetworkMetrics {
+            interfaces: vec![
+                wire::InterfaceMetrics {
+                    name: "eth0".into(),
+                    received_bytes: 5000,
+                    receive_bytes_per_second: Some(12.0),
+                    ..Default::default()
+                },
+                wire::InterfaceMetrics {
+                    name: "eth1".into(),
+                    receive_bytes_per_second: Some(8.0),
+                    ..Default::default()
+                },
+                wire::InterfaceMetrics {
+                    name: "docker0".into(),
+                    receive_bytes_per_second: Some(100.0),
+                    ..Default::default()
+                },
+            ],
+        };
+        let full = MetricBatch {
+            host: Some(wire::HostMetrics {
+                network: Some(network.clone()),
+                filesystems: vec![wire::FilesystemMetrics {
+                    path: "/".into(),
+                    capacity_bytes: 5000,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            containers: vec![
+                wire::ContainerMetrics {
+                    docker_id: "current".into(),
+                    host_cpu_percent: Some(5.0),
+                    cpu_percent: Some(20.0),
+                    network: Some(network),
+                    ..Default::default()
+                },
+                wire::ContainerMetrics {
+                    docker_id: "legacy".into(),
+                    cpu_percent: Some(40.0),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let project = |batch, fields| {
+            nodeye_monitoring::charts::frame(
+                &nodeye_monitoring::telemetry::metric_data(batch, chrono::DateTime::UNIX_EPOCH),
+                Some(4),
+                fields,
+            )
+        };
+        for (wire_fields, fields) in [
+            (wire::MetricHistoryFields::Host, Fields::Host),
+            (wire::MetricHistoryFields::Docker, Fields::MobileDocker),
+        ] {
+            let expected = project(full.clone(), fields);
+            let mut sample = full.clone();
+            compact_history_sample(&mut sample, wire_fields, fields == Fields::MobileDocker);
+            if fields == Fields::Host {
+                let host = sample.host.as_ref().unwrap();
+                assert!(host.filesystems.is_empty());
+                assert_eq!(host.network.as_ref().unwrap().interfaces.len(), 1);
+            } else {
+                assert!(sample.containers[0].cpu_percent.is_none());
+                assert_eq!(sample.containers[1].cpu_percent, Some(40.0));
+                assert_eq!(
+                    sample.containers[0]
+                        .network
+                        .as_ref()
+                        .unwrap()
+                        .interfaces
+                        .len(),
+                    1
+                );
+            }
+            assert_eq!(project(sample, fields), expected);
+        }
     }
 
     #[tokio::test]
@@ -974,7 +1116,7 @@ mod tests {
             assert_eq!(gateway.process_chart_rankings(agent), rankings_capable);
             for (series, fields, key) in [
                 ("cpu", Fields::Host, "cpu"),
-                ("docker_cpu", Fields::Docker, "worker"),
+                ("docker_cpu", Fields::MobileDocker, "worker"),
             ] {
                 for (statistics, rankings) in [(false, false), (true, false), (true, true)] {
                     if rankings && fields != Fields::Host {
@@ -1016,6 +1158,7 @@ mod tests {
                         };
                         assert_eq!(query.statistics, statistics);
                         assert_eq!(query.process_rankings, rankings);
+                        assert_eq!(query.limit_chart_rows, fields == Fields::MobileDocker);
                         let tail = telemetry.history_tail(&query);
                         let (sender, mut outgoing) = mpsc::channel(4);
                         send_history(repository.clone(), sender, query, tail).await;
