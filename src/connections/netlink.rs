@@ -32,14 +32,12 @@ fn interfaces() -> io::Result<Interfaces> {
         let Some(address) = item.address.and_then(ip) else {
             continue;
         };
-        result.local.insert(address);
-        if let Some(broadcast) = item.broadcast.and_then(ip) {
-            result.broadcasts.insert(broadcast);
-        }
+        let netmask = item.netmask.and_then(ip);
+        result.add_address(address, netmask, item.broadcast.and_then(ip));
         if ["docker", "br-", "cni", "podman"]
             .iter()
             .any(|p| item.interface_name.starts_with(p))
-            && let Some(mask) = item.netmask.and_then(ip)
+            && let Some(mask) = netmask
             && !mask.is_unspecified()
             && !matches!(address, IpAddr::V6(a) if a.is_unicast_link_local())
         {

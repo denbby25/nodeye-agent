@@ -92,6 +92,7 @@ For Intel `i915` devices without a sysfs utilization reading, the agent uses the
 services:
   agent:
     cap_add:
+      - NET_ADMIN
       - PERFMON
 ```
 
