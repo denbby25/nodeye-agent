@@ -29,6 +29,10 @@
 !/docker/
 !/docker/agent.toml
 !/src/
+!/src/connections/
+!/src/connections/*.rs
+!/connection-migrations/
+!/connection-migrations/*.sql
 !/src/events/
 !/src/events/*.rs
 !/src/gpu/

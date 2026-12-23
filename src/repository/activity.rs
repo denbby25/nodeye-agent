@@ -322,6 +322,15 @@ impl Repository {
                         .collect(),
                 })))
             }
+            Some(Query::NetworkConnections(query)) => {
+                if !nodeye_monitoring::activity::valid_connections_request(&query) {
+                    return Ok(None);
+                }
+                self.connections
+                    .read(query)
+                    .await
+                    .map(|page| Some(Reply::NetworkConnections(page)))
+            }
             Some(Query::ServerEvents(query)) => match &self.events {
                 Some(events) => events
                     .read(query)

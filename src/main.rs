@@ -2,6 +2,7 @@
 
 mod collector;
 mod config;
+mod connections;
 mod docker;
 mod docker_identity;
 mod docker_resources;
@@ -79,6 +80,7 @@ async fn serve(log_zone: Option<watch::Sender<Tz>>) -> Result<(), Box<dyn Error>
     let authorization = config.server_authorization()?;
     let telemetry = session::Telemetry::new(log_zone);
     let mut repository = Repository::open(&config.database_path, config.retention_days).await?;
+    repository.connections = connections::Connections::start(&config, &enrollment).await;
     match events::Events::start(&config, &enrollment).await {
         Ok(events) => repository.events = Some(events),
         Err(error) => log::warn!("Server events unavailable: {error}"),

@@ -5,6 +5,8 @@
 !Cargo.lock
 !build.rs
 !src/*.rs
+!src/connections/*.rs
+!connection-migrations/*.sql
 !src/events/*.rs
 !event-migrations/*.sql
 !src/gpu/i915.rs
