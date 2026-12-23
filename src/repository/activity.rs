@@ -21,8 +21,6 @@ pub(crate) const PROCESS_SAMPLE_INTERVAL_MILLIS: i64 = 1_000;
 pub(crate) struct ProcessUsage {
     pub cpu_available: bool,
     pub memory_available: bool,
-    pub disk_available: bool,
-    pub network_available: bool,
     pub rows: Vec<ProcessReading>,
 }
 
@@ -49,10 +47,7 @@ impl ProcessUsage {
             Some(ProcessPeaks {
                 rows: rows
                     .into_iter()
-                    .take(match metric {
-                        ProcessSort::Cpu | ProcessSort::Memory => PROCESS_CHART_LIMIT,
-                        _ => PROCESS_LIMIT,
-                    })
+                    .take(PROCESS_CHART_LIMIT)
                     .map(|row| ProcessPeak {
                         pid: row.pid,
                         name: row.name.clone(),
@@ -66,10 +61,7 @@ impl ProcessUsage {
         ProcessChartRankings {
             cpu: top(ProcessSort::Cpu, self.cpu_available),
             memory: top(ProcessSort::Memory, self.memory_available),
-            disk_read: top(ProcessSort::DiskRead, self.disk_available),
-            disk_write: top(ProcessSort::DiskWrite, self.disk_available),
-            receive: top(ProcessSort::Receive, self.network_available),
-            transmit: top(ProcessSort::Transmit, self.network_available),
+            ..Default::default()
         }
     }
 }
@@ -159,14 +151,13 @@ impl Repository {
         let slot = observed_at / PROCESS_SAMPLE_INTERVAL_MILLIS;
         let mut tx = self.pool.begin().await?;
         let inserted = sqlx::query(
-            "INSERT INTO process_usage_snapshot VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+            "INSERT INTO process_usage_snapshot (slot, observed_at_millis, cpu_available, memory_available)
+             VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
         )
         .bind(slot)
         .bind(observed_at)
         .bind(usage.cpu_available)
         .bind(usage.memory_available)
-        .bind(usage.disk_available)
-        .bind(usage.network_available)
         .execute(&mut *tx)
         .await?;
         if inserted.rows_affected() == 0 {
@@ -448,7 +439,6 @@ mod tests {
                     value: f64::from(pid),
                 })
                 .collect(),
-            ..Default::default()
         };
         let rankings = usage.chart_rankings(30_000);
         assert!(rankings.memory.is_none());
@@ -508,8 +498,6 @@ mod tests {
             }],
             ..Default::default()
         };
-        usage.disk_available = true;
-        usage.network_available = true;
         let directions = [
             ("disk_read", ProcessSort::DiskRead, 100.0),
             ("disk_write", ProcessSort::DiskWrite, 200.0),
@@ -527,12 +515,18 @@ mod tests {
         }
         repo.store_process_usage("boot", start + 10_000, &usage)
             .await?;
-        // Disk is idle, network is unavailable. Only idle seconds count in averages.
-        usage.network_available = false;
         usage.rows.truncate(1);
         usage.rows[0].value = 6.0;
         repo.store_process_usage("boot", start + 11_000, &usage)
             .await?;
+        // Simulate retained samples from an agent that recorded process I/O.
+        sqlx::query(
+            "UPDATE process_usage_snapshot SET disk_available=1, network_available=(observed_at_millis=?1)
+             WHERE observed_at_millis>=?1",
+        )
+        .bind(start + 10_000)
+        .execute(&repo.pool)
+        .await?;
 
         let gateway = Gateway::default();
         let agent = Uuid::new_v4();

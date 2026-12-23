@@ -272,8 +272,6 @@ fn sample(proc: &Path, first: &Baseline, sort_for_display: bool) -> io::Result<S
 
 pub(crate) async fn record_process_usage(
     proc: PathBuf,
-    root: Option<PathBuf>,
-    network: bool,
     agent_boot: String,
     repository: Repository,
     rankings: watch::Sender<Option<(i64, ProcessChartRankings)>>,
@@ -283,7 +281,6 @@ pub(crate) async fn record_process_usage(
         .ok()
         .and_then(|value| uuid::Uuid::parse_str(value.trim()).ok())
         .map_or(agent_boot, |value| value.to_string());
-    let mut traces = super::process_io::Traces::start(proc.clone(), root, network).await;
     let mut ticks = time::interval(Duration::from_millis(PROCESS_SAMPLE_INTERVAL_MILLIS as u64));
     ticks.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut previous: Option<Arc<Baseline>> = None;
@@ -298,8 +295,7 @@ pub(crate) async fn record_process_usage(
         })
         .await;
         let error = match result {
-            Ok(Ok((observed_at, mut usage, baseline))) => {
-                traces.append(&mut usage, &baseline.processes, observed_at);
+            Ok(Ok((observed_at, usage, baseline))) => {
                 previous = Some(baseline);
                 let result = repository
                     .store_process_usage(&boot, observed_at, &usage)
