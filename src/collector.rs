@@ -44,6 +44,8 @@ pub(crate) async fn run(
     let (process_rankings, process_snapshot) = watch::channel(None);
     let process_history = tokio::spawn(record_process_usage(
         config.host_proc.clone(),
+        config.host_root.clone(),
+        config.monitor_host_network,
         telemetry.boot.clone(),
         repository.clone(),
         process_rankings,
