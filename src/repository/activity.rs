@@ -21,6 +21,8 @@ pub(crate) const PROCESS_SAMPLE_INTERVAL_MILLIS: i64 = 1_000;
 pub(crate) struct ProcessUsage {
     pub cpu_available: bool,
     pub memory_available: bool,
+    pub disk_available: bool,
+    pub network_available: bool,
     pub rows: Vec<ProcessReading>,
 }
 
@@ -47,7 +49,10 @@ impl ProcessUsage {
             Some(ProcessPeaks {
                 rows: rows
                     .into_iter()
-                    .take(PROCESS_CHART_LIMIT)
+                    .take(match metric {
+                        ProcessSort::Cpu | ProcessSort::Memory => PROCESS_CHART_LIMIT,
+                        _ => PROCESS_LIMIT,
+                    })
                     .map(|row| ProcessPeak {
                         pid: row.pid,
                         name: row.name.clone(),
@@ -61,6 +66,10 @@ impl ProcessUsage {
         ProcessChartRankings {
             cpu: top(ProcessSort::Cpu, self.cpu_available),
             memory: top(ProcessSort::Memory, self.memory_available),
+            disk_read: top(ProcessSort::DiskRead, self.disk_available),
+            disk_write: top(ProcessSort::DiskWrite, self.disk_available),
+            receive: top(ProcessSort::Receive, self.network_available),
+            transmit: top(ProcessSort::Transmit, self.network_available),
         }
     }
 }
@@ -150,12 +159,14 @@ impl Repository {
         let slot = observed_at / PROCESS_SAMPLE_INTERVAL_MILLIS;
         let mut tx = self.pool.begin().await?;
         let inserted = sqlx::query(
-            "INSERT INTO process_usage_snapshot VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
+            "INSERT INTO process_usage_snapshot VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
         )
         .bind(slot)
         .bind(observed_at)
         .bind(usage.cpu_available)
         .bind(usage.memory_available)
+        .bind(usage.disk_available)
+        .bind(usage.network_available)
         .execute(&mut *tx)
         .await?;
         if inserted.rows_affected() == 0 {
@@ -264,9 +275,17 @@ impl Repository {
         match query {
             Some(Query::ProcessPeaks(request)) => {
                 let span = request.end_millis.checked_sub(request.start_millis);
+                let valid_metric = match request.metric() {
+                    ProcessSort::Cpu | ProcessSort::Memory => true,
+                    ProcessSort::DiskRead
+                    | ProcessSort::DiskWrite
+                    | ProcessSort::Receive
+                    | ProcessSort::Transmit => request.statistics,
+                    _ => false,
+                };
                 if request.start_millis <= 0
                     || !span.is_some_and(|value| (1..=MAX_PROCESS_WINDOW_MILLIS).contains(&value))
-                    || !matches!(request.metric(), ProcessSort::Cpu | ProcessSort::Memory)
+                    || !valid_metric
                 {
                     return Ok(None);
                 }
@@ -352,12 +371,25 @@ impl Repository {
         &self,
         request: &nodeye_agent::protocol::ReadProcessPeaks,
     ) -> Result<Reply, sqlx::Error> {
+        let source = match request.metric() {
+            ProcessSort::Cpu => "cpu",
+            ProcessSort::Memory => "memory",
+            ProcessSort::DiskRead | ProcessSort::DiskWrite => "disk",
+            ProcessSort::Receive | ProcessSort::Transmit => "network",
+            _ => {
+                return Err(sqlx::Error::InvalidArgument(
+                    "Invalid process metric".into(),
+                ));
+            }
+        };
         // SQLite selects the unaggregated slot from a row containing the sole
         // MAX aggregate. Clamp a span that started before this window.
         let rows = sqlx::query_as::<_, (u32, String, f64, f64, i64)>(
             "WITH bounds AS (
                 SELECT min(slot) AS first,max(slot) AS last,
-                       count(*) FILTER (WHERE CASE ?1 WHEN ?2 THEN cpu_available ELSE memory_available END) AS samples
+                       count(*) FILTER (WHERE CASE ?2
+                           WHEN 'cpu' THEN cpu_available WHEN 'memory' THEN memory_available
+                           WHEN 'disk' THEN disk_available WHEN 'network' THEN network_available END) AS samples
                 FROM process_usage_snapshot WHERE observed_at_millis>=?3 AND observed_at_millis<?4
              ), ranked AS (
                 SELECT pid,name,boot_id,started,
@@ -372,7 +404,7 @@ impl Repository {
              ORDER BY CASE WHEN ?5 THEN peak ELSE average END DESC,pid,boot_id,started LIMIT ?6",
         )
         .bind(request.metric)
-        .bind(ProcessSort::Cpu as i32)
+        .bind(source)
         .bind(request.start_millis.max(now_millis() - self.retention_millis))
         .bind(request.end_millis)
         .bind(request.by_peak)
@@ -416,6 +448,7 @@ mod tests {
                     value: f64::from(pid),
                 })
                 .collect(),
+            ..Default::default()
         };
         let rankings = usage.chart_rankings(30_000);
         assert!(rankings.memory.is_none());
@@ -452,7 +485,7 @@ mod tests {
         let start = now_millis() - 60_000;
         let metric = ProcessSort::Cpu as i32;
         // Reproduce a retained row whose slot uses the previous ten-second cadence.
-        sqlx::query("INSERT INTO process_usage_snapshot VALUES (?, ?, 1, 1)")
+        sqlx::query("INSERT INTO process_usage_snapshot (slot,observed_at_millis,cpu_available,memory_available) VALUES (?, ?, 1, 1)")
             .bind(start / 10_000)
             .bind(start)
             .execute(&repo.pool)
@@ -475,8 +508,28 @@ mod tests {
             }],
             ..Default::default()
         };
+        usage.disk_available = true;
+        usage.network_available = true;
+        let directions = [
+            ("disk_read", ProcessSort::DiskRead, 100.0),
+            ("disk_write", ProcessSort::DiskWrite, 200.0),
+            ("receive", ProcessSort::Receive, 300.0),
+            ("transmit", ProcessSort::Transmit, 400.0),
+        ];
+        for (_, metric, value) in directions {
+            usage.rows.push(ProcessReading {
+                metric,
+                pid: 12,
+                started: 1,
+                name: "app".into(),
+                value,
+            });
+        }
         repo.store_process_usage("boot", start + 10_000, &usage)
             .await?;
+        // Disk is idle, network is unavailable. Only idle seconds count in averages.
+        usage.network_available = false;
+        usage.rows.truncate(1);
         usage.rows[0].value = 6.0;
         repo.store_process_usage("boot", start + 11_000, &usage)
             .await?;
@@ -508,7 +561,13 @@ mod tests {
                 json!({"kind":"process_statistics","metric":"cpu","start":start,"end":end,"by_peak":true}),
                 json!({"pid":12,"name":"app","average":42.0,"peak":90.0,"peak_at":start + 10_000}),
             ),
-        ] {
+        ].into_iter().chain(directions.map(|(key, metric, peak)| {
+            let average = if matches!(metric, ProcessSort::DiskRead | ProcessSort::DiskWrite) {peak / 2.0} else {peak};
+            (
+                json!({"kind":"process_statistics","metric":key,"start":start,"end":end,"by_peak":true}),
+                json!({"pid":12,"name":"app","average":average,"peak":peak,"peak_at":start + 10_000}),
+            )
+        })) {
             let read = activity::read(&gateway, agent, serde_json::from_value(query)?);
             let peer = async {
                 let Some(Payload::ReadActivityHistory(request)) =
