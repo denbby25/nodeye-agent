@@ -104,6 +104,7 @@ pub async fn run(
         Capability::HostMetrics,
         Capability::HostProcesses,
         Capability::ActivityHistory,
+        Capability::NetworkConnections,
         Capability::StorageDirectory,
         Capability::ProgressiveStorage,
         Capability::HostProcessNameSort,
@@ -581,6 +582,7 @@ async fn drive(
             _ = heartbeat.tick() => {
                 queue(sender, Payload::Heartbeat(Heartbeat {
                     login: repository.events.as_ref().and_then(|events| events.pending()),
+                    connections_revision: Some(repository.connections.revision()),
                     server_events_revision: repository.events.as_ref().map(crate::events::Events::revision),
                     sent_at: Some(Timestamp::from(SystemTime::now())),
                 }))?;
