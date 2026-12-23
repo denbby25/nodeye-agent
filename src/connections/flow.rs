@@ -30,6 +30,23 @@ pub(super) struct Interfaces {
 }
 
 impl Interfaces {
+    pub fn add_address(
+        &mut self,
+        address: IpAddr,
+        netmask: Option<IpAddr>,
+        broadcast: Option<IpAddr>,
+    ) {
+        self.local.insert(address);
+        // /31 links and /32 host routes have no directed broadcast. Some
+        // interface records also report the interface's own address here.
+        if let (IpAddr::V4(address), Some(IpAddr::V4(broadcast))) = (address, broadcast)
+            && address != broadcast
+            && !matches!(netmask, Some(IpAddr::V4(mask)) if u32::from(mask).count_zeros() < 2)
+        {
+            self.broadcasts.insert(IpAddr::V4(broadcast));
+        }
+    }
+
     fn internal(&self, ip: IpAddr) -> bool {
         self.bridges
             .iter()
@@ -45,12 +62,14 @@ impl Interfaces {
         let dst = flow.original.destination.ip();
         let target = flow.reply.source.ip();
         let sender = flow.reply.destination.ip();
+        // getifaddrs can report a local /32 IPv4 address as its broadcast
+        // address. Keep that local unicast eligible for monitoring.
         for ip in [src, dst, target, sender] {
             if ip.is_loopback()
                 || ip.is_multicast()
                 || ip.is_unspecified()
                 || matches!(ip, IpAddr::V4(a) if a.is_broadcast())
-                || self.broadcasts.contains(&ip)
+                || (self.broadcasts.contains(&ip) && !self.local.contains(&ip))
             {
                 return None;
             }

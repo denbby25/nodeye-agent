@@ -250,6 +250,56 @@ mod tests {
         assert_eq!(interfaces.direction(&f), Some("outbound"));
     }
 
+    #[test]
+    fn interface_prefixes_only_register_directed_ipv4_broadcasts() {
+        for (address, mask, broadcast, valid) in [
+            ("192.0.2.10", "255.255.255.255", "192.0.2.10", false),
+            ("192.0.2.10", "255.255.255.254", "192.0.2.11", false),
+            ("192.0.2.10", "255.255.255.252", "192.0.2.11", true),
+            ("192.0.2.10", "255.255.255.0", "192.0.2.255", true),
+            ("192.0.2.10", "255.255.0.0", "192.0.255.255", true),
+            ("192.0.2.10", "255.255.255.0", "192.0.2.10", false),
+            ("2001:db8::1", "ffff:ffff:ffff:ffff::", "2001:db8::1", false),
+        ] {
+            let address = address.parse().unwrap();
+            let mask = mask.parse().unwrap();
+            let broadcast = broadcast.parse().unwrap();
+            let mut interfaces = Interfaces::default();
+            interfaces.add_address(address, Some(mask), Some(broadcast));
+            assert!(interfaces.local.contains(&address));
+            assert_eq!(interfaces.broadcasts.contains(&broadcast), valid);
+        }
+    }
+
+    #[test]
+    fn local_host_route_remains_unicast_when_reported_as_broadcast() {
+        let host = "192.0.2.10".parse().unwrap();
+        let mut interfaces = Interfaces::default();
+        interfaces.local.insert(host);
+        interfaces.broadcasts.insert(host);
+        interfaces
+            .broadcasts
+            .insert("198.51.100.255".parse().unwrap());
+
+        let mut f = flow(1, Some(3));
+        f.original = Tuple {
+            source: "198.51.100.20:55540".parse().unwrap(),
+            destination: "192.0.2.10:6622".parse().unwrap(),
+        };
+        f.reply = Tuple {
+            source: f.original.destination,
+            destination: f.original.source,
+        };
+        assert_eq!(interfaces.direction(&f), Some("inbound"));
+
+        std::mem::swap(&mut f.original, &mut f.reply);
+        assert_eq!(interfaces.direction(&f), Some("outbound"));
+
+        f.original.destination = "198.51.100.255:6622".parse().unwrap();
+        f.reply.source = f.original.destination;
+        assert_eq!(interfaces.direction(&f), None);
+    }
+
     #[tokio::test]
     async fn tracks_handshakes_retransmissions_nat_udp_and_missed_destroys() {
         let dir = tempfile::tempdir().unwrap();

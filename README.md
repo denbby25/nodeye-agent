@@ -30,6 +30,7 @@ The read-only `/sys:/host/sys` mount lets the agent read temperatures from Linux
 
 ```sh
 docker run -d --name nodeye-agent --restart unless-stopped --network host \
+  --cap-add NET_ADMIN \
   -e NODEYE_AGENT_SERVER_KEY=YOUR_TOKEN_HERE \
   -v /var/run/docker.sock:/var/run/docker.sock:ro \
   -v /:/host:ro,rslave \
@@ -52,6 +53,8 @@ services:
     container_name: nodeye-agent
     restart: unless-stopped
     network_mode: host
+    cap_add:
+      - NET_ADMIN
     environment:
       NODEYE_AGENT_SERVER_KEY: YOUR_TOKEN_HERE
     volumes:
