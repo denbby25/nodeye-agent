@@ -568,7 +568,7 @@ async fn drive(
                         };
                         if history.is_empty() || (parallel_history && history.len() < limit) {
                             parallel_history = limit > 1;
-                            let tail = telemetry.history_tail(&request);
+                            let tail = telemetry.history_tail(&request, repository.history_start());
                             history.spawn(send_history(repository.clone(), history_sender.clone(), request, tail));
                         } else {
                             log::debug!("Rejected metric history request because its concurrency limit was reached");
@@ -1205,7 +1205,7 @@ mod tests {
                         assert_eq!(query.statistics, statistics);
                         assert_eq!(query.process_rankings, rankings);
                         assert_eq!(query.limit_chart_rows, fields == Fields::MobileDocker);
-                        let tail = telemetry.history_tail(&query);
+                        let tail = telemetry.history_tail(&query, repository.history_start());
                         let (sender, mut outgoing) = mpsc::channel(4);
                         send_history(repository.clone(), sender, query, tail).await;
                         while let Some(AgentFrame {

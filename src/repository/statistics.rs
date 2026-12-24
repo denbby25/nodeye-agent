@@ -1,4 +1,4 @@
-use super::{ProcessUsage, Repository, timestamp_millis};
+use super::{ProcessUsage, Repository};
 use nodeye_agent::protocol::{
     MetricBatch, MetricBucket, MetricStatistic, NetworkMetrics, ProcessPeak, ProcessPeaks,
     ProcessSort,
@@ -8,12 +8,12 @@ use nodeye_monitoring::charts::{
 };
 use prost::Message;
 use sqlx::SqliteConnection;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 
 // All historical chart intervals are multiples of 30 seconds. Use six-minute
 // summaries for the interiors of long intervals, retaining exact edges.
 const SHORT: i64 = 30_000;
-const LONG: i64 = 360_000;
+pub(super) const LONG: i64 = 360_000;
 const SAMPLE_COUNT: &str = "";
 
 #[derive(Clone, Default)]
@@ -154,14 +154,10 @@ fn visit(batch: &MetricBatch, mut add: impl FnMut(Series, &str, Option<&str>, Op
 
 pub(super) async fn store(
     conn: &mut SqliteConnection,
-    batches: &VecDeque<MetricBatch>,
+    batches: &[(i64, &MetricBatch)],
 ) -> Result<(), sqlx::Error> {
     let mut pages = BTreeMap::<(i32, i64, i64), Bucket>::new();
-    for batch in batches {
-        let Some(ts) = &batch.observed_at else {
-            continue;
-        };
-        let time = timestamp_millis(ts);
+    for &(time, batch) in batches {
         visit(batch, |series, id, name, value| {
             for width in [SHORT, LONG] {
                 pages
@@ -408,6 +404,7 @@ mod tests {
     use nodeye_agent::protocol::{
         ContainerMetrics, DiskRates, HostMetrics, InterfaceMetrics, MemoryMetrics,
     };
+    use std::collections::VecDeque;
     use std::{
         path::Path,
         time::{Duration, SystemTime},

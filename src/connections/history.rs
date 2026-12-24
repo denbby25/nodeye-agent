@@ -1,6 +1,12 @@
 use super::flow::Flow;
 use sqlx::{SqliteConnection, SqlitePool};
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
+};
 
 const MAX_ROWS: i64 = 500_000;
 const RETENTION: i64 = 30 * 86_400_000_000;
@@ -15,6 +21,7 @@ pub(super) enum Event {
 pub(super) struct Writer {
     pub revision: i64,
     missing: HashSet<i64>,
+    history_start: Arc<AtomicI64>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -66,6 +73,13 @@ async fn resolve(
 }
 
 impl Writer {
+    pub(super) fn new(history_start: Arc<AtomicI64>) -> Self {
+        Self {
+            history_start,
+            ..Default::default()
+        }
+    }
+
     fn advance(&mut self, now: i64) -> i64 {
         self.revision = now.max(self.revision + 1);
         self.revision
@@ -179,7 +193,7 @@ impl Writer {
     }
 
     pub async fn apply(&mut self, db: &SqlitePool, batch: &[Event]) -> Result<(), sqlx::Error> {
-        let mut tx = db.begin().await?;
+        let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
         for event in batch {
             match event {
                 Event::Begin => {
@@ -193,14 +207,16 @@ impl Writer {
                     .collect();
                 }
                 Event::Observed(flow, direction, now) => {
-                    self.observe(&mut tx, flow, direction, *now).await?
+                    if *now >= self.history_start.load(Ordering::Acquire) {
+                        self.observe(&mut tx, flow, direction, *now).await?;
+                    }
                 }
                 Event::End => {
                     let now = chrono::Utc::now().timestamp_micros();
                     for (i, id) in std::mem::take(&mut self.missing).into_iter().enumerate() {
                         if i > 0 && i % 256 == 0 {
                             tx.commit().await?;
-                            tx = db.begin().await?;
+                            tx = db.begin_with("BEGIN IMMEDIATE").await?;
                         }
                         sqlx::query("UPDATE connection SET flow=NULL,
                             revision=CASE WHEN status IN ('pending','established') THEN ? ELSE revision END,
@@ -498,6 +514,21 @@ mod tests {
             assert_eq!(row.direction, "outbound");
             assert_eq!(row.destination_port, 443);
         }
+    }
+
+    #[tokio::test]
+    async fn queued_flows_older_than_the_clear_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(&dir.path().join("history")).await.unwrap();
+        let start = Arc::new(AtomicI64::new(0));
+        let mut writer = Writer::new(start.clone());
+        let at = chrono::Utc::now().timestamp_micros();
+        let batch = [event(1, 1, at - 1), event(2, 1, at)];
+        start.store(at, Ordering::Release);
+        writer.apply(&db, &batch).await.unwrap();
+        let page = query::read(&db, recent()).await.unwrap();
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0].id, at);
     }
 
     #[tokio::test]

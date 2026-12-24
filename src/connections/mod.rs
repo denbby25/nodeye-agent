@@ -21,6 +21,7 @@ pub(crate) struct Connections {
     pub(crate) pool: Option<SqlitePool>,
     collection: Arc<AtomicI32>,
     marker: Arc<AtomicI64>,
+    history_start: Arc<AtomicI64>,
 }
 
 impl Connections {
@@ -55,6 +56,10 @@ impl Connections {
         if self.collection.swap(state as i32, Ordering::Relaxed) != state as i32 {
             self.marker.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    pub(crate) fn start_history_at(&self, micros: i64) {
+        self.history_start.store(micros, Ordering::Release);
     }
 
     pub(crate) fn history_cleared(&self) {
@@ -121,7 +126,7 @@ impl Connections {
         mut rx: tokio::sync::mpsc::Receiver<history::Event>,
         cleanup: &mut tokio::time::Interval,
     ) -> Result<(), sqlx::Error> {
-        let mut writer = history::Writer::default();
+        let mut writer = history::Writer::new(self.history_start.clone());
         writer.revision = sqlx::query_scalar("SELECT coalesce(max(revision),0) FROM connection")
             .fetch_one(pool)
             .await?;

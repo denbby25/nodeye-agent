@@ -149,7 +149,11 @@ impl Repository {
         usage: &ProcessUsage,
     ) -> Result<(), sqlx::Error> {
         let slot = observed_at / PROCESS_SAMPLE_INTERVAL_MILLIS;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let start = self.history_start();
+        if observed_at < start {
+            return tx.commit().await;
+        }
         let inserted = sqlx::query(
             "INSERT INTO process_usage_snapshot (slot, observed_at_millis, cpu_available, memory_available)
              VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
@@ -169,11 +173,13 @@ impl Repository {
         // Extend unchanged readings across adjacent slots to keep stable processes compact.
         for batch in usage.rows.chunks(1_000) {
             QueryBuilder::new(
-                "WITH snapshot(boot_id, slot) AS (VALUES (",
+                "WITH snapshot(boot_id, slot, first_slot) AS (VALUES (",
             )
             .push_bind(boot)
             .push(", ")
             .push_bind(slot)
+            .push(", ")
+            .push_bind(start / PROCESS_SAMPLE_INTERVAL_MILLIS)
             .push(")), readings(metric, pid, started, name, value) AS (")
             .push_values(batch, |mut statement, row| {
                 statement
@@ -189,7 +195,7 @@ impl Repository {
                  SELECT r.metric, s.boot_id, r.pid, r.started,
                         coalesce(p.first_slot, s.slot), coalesce(p.last_slot, s.slot), r.name, r.value
                  FROM snapshot s CROSS JOIN readings r LEFT JOIN process_usage_span p
-                   ON p.last_slot = s.slot - 1 AND p.metric = r.metric AND p.boot_id = s.boot_id
+                   ON p.last_slot = s.slot - 1 AND p.last_slot >= s.first_slot AND p.metric = r.metric AND p.boot_id = s.boot_id
                   AND p.pid = r.pid AND p.started = r.started AND p.name = r.name AND p.value = r.value
                  WHERE true ON CONFLICT DO UPDATE SET last_slot = (SELECT slot FROM snapshot)",
             )
@@ -220,7 +226,10 @@ impl Repository {
         nanos: i64,
         event: &DockerEvent,
     ) -> Result<(), sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if nanos < self.history_start() * 1_000_000 {
+            return tx.commit().await;
+        }
         sqlx::query(
             "INSERT INTO docker_event (observed_at_nanos, resource_type, action, resource_id, name)
              VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",

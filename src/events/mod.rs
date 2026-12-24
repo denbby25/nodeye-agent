@@ -34,6 +34,7 @@ pub(crate) struct Events {
     collecting: Arc<AtomicBool>,
     files: Arc<AtomicBool>,
     revision: Arc<AtomicI64>,
+    history_start: Arc<AtomicI64>,
     ssh: Arc<review::SshCache>,
     pending: watch::Receiver<Option<LoginNotice>>,
     ack: mpsc::Sender<String>,
@@ -73,6 +74,7 @@ pub(crate) async fn fixture(root: &std::path::Path) -> Result<Events, Error> {
         collecting: Default::default(),
         files: Default::default(),
         revision: Default::default(),
+        history_start: Default::default(),
         ssh: Default::default(),
         pending: tokio::sync::watch::channel(None).1,
         ack: tokio::sync::mpsc::channel(1).0,
@@ -95,6 +97,7 @@ impl Events {
             collecting: Arc::default(),
             files: Arc::default(),
             revision: Arc::new(AtomicI64::new(now())),
+            history_start: Arc::default(),
             ssh: Arc::default(),
             pending,
             ack,
@@ -111,11 +114,15 @@ impl Events {
         self.collecting.load(Ordering::Relaxed) || self.files.load(Ordering::Relaxed)
     }
 
-    // Include source availability so restarting a quiet log source refreshes the page.
+    pub(crate) fn start_history_at(&self, millis: i64) {
+        self.history_start.store(millis, Ordering::Release);
+    }
+
     pub(crate) fn history_cleared(&self) {
         self.revision.fetch_add(1, Ordering::Relaxed);
     }
 
+    // Include source availability so restarting a quiet log source refreshes the page.
     pub fn revision(&self) -> i64 {
         (self.revision.load(Ordering::Relaxed) << 1) | i64::from(self.collecting())
     }
@@ -197,8 +204,9 @@ impl Events {
         cursor: &str,
         entries: Vec<parse::Entry>,
     ) -> Result<(), sqlx::Error> {
-        let mut tx = self.db.begin().await?;
-        let cutoff = self.cutoff();
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        let start = self.history_start.load(Ordering::Acquire);
+        let cutoff = self.cutoff().max(start);
         let mut changed = false;
         for entry in entries {
             let e = entry.row;
@@ -214,10 +222,11 @@ impl Events {
                 "INSERT INTO event(observed,category,level,service,message,ip,bucket,
                                   fingerprint,source,login_user,pending)
                 SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11 WHERE NOT EXISTS (
-                  SELECT 1 FROM event WHERE fingerprint=?8 AND source<>?9 AND observed BETWEEN ?1-2000 AND ?1+2000
+                  SELECT 1 FROM event WHERE fingerprint=?8 AND source<>?9 AND observed BETWEEN max(?12,?1-2000) AND ?1+2000
                 ) ON CONFLICT(bucket,fingerprint,level) WHERE bucket IS NOT NULL
-                DO UPDATE SET occurrences=occurrences+1, observed=max(observed,excluded.observed)
-                WHERE event.source=excluded.source",
+                DO UPDATE SET occurrences=CASE WHEN event.observed<?12 THEN 1 ELSE occurrences+1 END,
+                    observed=max(observed,excluded.observed), source=excluded.source
+                WHERE event.source=excluded.source OR event.observed<?12",
             )
             .bind(e.observed_at_millis)
             .bind(&e.category)
@@ -230,6 +239,7 @@ impl Events {
             .bind(source)
             .bind(entry.user)
             .bind(notice)
+            .bind(start)
             .execute(&mut *tx)
             .await?;
             if result.rows_affected() > 0 {

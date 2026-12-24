@@ -65,6 +65,7 @@ impl Telemetry {
     pub(super) fn history_tail(
         &self,
         request: &wire::ReadMetricHistory,
+        history_start: i64,
     ) -> BTreeMap<i64, MetricBatch> {
         let step = i64::from(request.step_seconds) * 1_000;
         if step < 30_000 || request.start_millis <= 0 {
@@ -74,6 +75,7 @@ impl Telemetry {
         let mut samples = BTreeMap::new();
         for batch in data.batches.iter().rev() {
             if let Some(time) = observed_millis(batch)
+                && time >= history_start
                 && (request.start_millis..request.end_millis).contains(&time)
             {
                 samples
@@ -154,6 +156,40 @@ pub(super) fn observed_millis(batch: &MetricBatch) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_skips_pruned_samples_without_breaking_live_replay() {
+        let telemetry = Telemetry::new(None);
+        for sequence in 1..=2 {
+            telemetry.push(
+                MetricBatch {
+                    sequence,
+                    observed_at: Some(prost_types::Timestamp {
+                        seconds: sequence as i64,
+                        nanos: 0,
+                    }),
+                    ..Default::default()
+                },
+                None,
+            );
+        }
+        let request = wire::ReadMetricHistory {
+            start_millis: 1,
+            end_millis: 30001,
+            step_seconds: 30,
+            statistics: true,
+            ..Default::default()
+        };
+        let tail = telemetry.history_tail(&request, 2000);
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[&2000].sequence, 2);
+        let (sender, mut receiver) = mpsc::channel(16);
+        telemetry.send(&sender, &mut 0, 0, &mut 0).unwrap();
+        assert!(matches!(
+            receiver.try_recv().unwrap().payload,
+            Some(Payload::Metrics(MetricBatch { sequence: 1, .. }))
+        ));
+    }
 
     #[test]
     fn replay_reports_evicted_samples_before_resuming_at_the_retained_sequence() {

@@ -23,6 +23,7 @@ pub(crate) struct Repository {
     pub events: Option<crate::events::Events>,
     pool: SqlitePool,
     pub(crate) reporting: std::sync::Arc<tokio::sync::Mutex<()>>,
+    history_start: std::sync::Arc<std::sync::atomic::AtomicI64>,
     history_prune: std::sync::Arc<tokio::sync::Mutex<()>>,
     retention_millis: i64,
 }
@@ -60,6 +61,7 @@ impl Repository {
             events: None,
             pool,
             reporting: Default::default(),
+            history_start: Default::default(),
             history_prune: Default::default(),
             retention_millis,
         })
@@ -199,34 +201,45 @@ impl Repository {
         .await
     }
 
+    pub(crate) fn history_start(&self) -> i64 {
+        self.history_start
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub async fn store(&self, metrics: &VecDeque<MetricBatch>) -> Result<(), sqlx::Error> {
         if metrics.is_empty() {
             return Ok(());
         }
 
-        let rows = metrics
-            .iter()
-            .map(|batch| {
-                let timestamp = batch.observed_at.as_ref().ok_or_else(|| {
-                    sqlx::Error::Io(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "missing metric timestamp",
-                    ))
-                })?;
-                Ok((timestamp_millis(timestamp), batch.encode_to_vec()))
-            })
-            .collect::<Result<Vec<_>, sqlx::Error>>()?;
-
-        let mut tx = self.pool.begin().await?;
+        // Sampling keeps up to two minutes in memory. Check the boundary after
+        // taking the same SQLite write lock as the prune, including on retries.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let start = self.history_start();
+        let mut rows = Vec::with_capacity(metrics.len());
+        for batch in metrics {
+            let timestamp = batch.observed_at.as_ref().ok_or_else(|| {
+                sqlx::Error::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "missing metric timestamp",
+                ))
+            })?;
+            let at = timestamp_millis(timestamp);
+            if at >= start {
+                rows.push((at, batch));
+            }
+        }
+        if rows.is_empty() {
+            return tx.commit().await;
+        }
         QueryBuilder::new("INSERT INTO metric_batches (observed_at_millis, batch) ")
-            .push_values(rows, |mut row, (observed_at, payload)| {
-                row.push_bind(observed_at).push_bind(payload);
+            .push_values(&rows, |mut row, (observed_at, batch)| {
+                row.push_bind(*observed_at).push_bind(batch.encode_to_vec());
             })
             .build()
             .persistent(false)
             .execute(&mut *tx)
             .await?;
-        statistics::store(&mut tx, metrics).await?;
+        statistics::store(&mut tx, &rows).await?;
         prune(&mut tx, now_millis() - self.retention_millis).await?;
         sqlx::query("DELETE FROM container_operation WHERE created_at < unixepoch() - 2592000")
             .execute(&mut *tx)

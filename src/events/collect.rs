@@ -347,6 +347,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repeated_messages_do_not_merge_across_a_clear() -> Result<(), Error> {
+        let temp = tempfile::tempdir()?;
+        let events = fixture(temp.path()).await?;
+        let at = now() / 60_000 * 60_000 + 1000;
+        let message = |time| entry(time, "app", "repeated", None, true);
+        events.save("journal", "one", vec![message(at - 1)]).await?;
+        events.start_history_at(at);
+        events
+            .save(
+                "syslog",
+                "two",
+                vec![message(at - 1), message(at), message(at + 1)],
+            )
+            .await?;
+        let page = events.read(Default::default()).await?;
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0].occurrences, 2);
+        assert_eq!(page.rows[0].observed_at_millis, at + 1);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn revision_tracks_rows_and_counts_but_not_cursor_only_changes() -> Result<(), Error> {
         let temp = tempfile::tempdir()?;
         let events = fixture(temp.path()).await?;

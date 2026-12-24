@@ -98,7 +98,7 @@ pub(crate) async fn run(
                 let docker_inventory_available = inventory.is_some();
                 let observed_ms = observed_at.seconds * 1_000 + i64::from(observed_at.nanos) / 1_000_000;
                 let rankings = process_snapshot.borrow().as_ref()
-                    .filter(|(at, _)| observed_ms.abs_diff(*at) < 1_000)
+                    .filter(|(at, _)| *at >= repository.history_start() && observed_ms.abs_diff(*at) < 1_000)
                     .map(|(_, rankings)| rankings.clone());
                 if pending.len() == MAX_BUFFERED_SAMPLES {
                     pending.pop_front();
