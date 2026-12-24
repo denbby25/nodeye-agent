@@ -4,14 +4,23 @@ use nodeye_agent::protocol::{
 use nodeye_monitoring::activity::CONNECTION_LIMIT;
 use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection, SqlitePool, sqlite::SqliteRow};
 
-fn connection(row: SqliteRow) -> Result<NetworkConnection, sqlx::Error> {
+fn connection(row: SqliteRow, events: bool) -> Result<NetworkConnection, sqlx::Error> {
     let id = row.try_get("id")?;
     let revision = row.try_get("revision")?;
     Ok(NetworkConnection {
         id,
         revision,
-        first_millis: id / 1000,
-        last_millis: revision / 1000,
+        first_millis: if events {
+            row.try_get::<Option<i64>, _>("connection_id")?
+                .unwrap_or(id)
+        } else {
+            id
+        } / 1000,
+        last_millis: if events {
+            row.try_get("received")?
+        } else {
+            revision
+        } / 1000,
         source: row.try_get("source")?,
         source_port: row.try_get("source_port")?,
         destination: row.try_get("destination")?,
@@ -35,13 +44,17 @@ fn connection(row: SqliteRow) -> Result<NetworkConnection, sqlx::Error> {
 async fn attach_history(
     db: &mut SqliteConnection,
     rows: &mut [NetworkConnection],
+    events: bool,
 ) -> Result<(), sqlx::Error> {
     if rows.is_empty() {
         return Ok(());
     }
-    let mut sql = QueryBuilder::<Sqlite>::new(
-        "SELECT connection_id, status, observed FROM connection_observation WHERE connection_id IN (",
-    );
+    let mut sql = QueryBuilder::<Sqlite>::new(if events {
+        "SELECT e.revision, o.status, o.observed FROM connection_event e
+             JOIN connection_observation o ON o.connection_id=e.connection_id WHERE e.revision IN ("
+    } else {
+        "SELECT connection_id, status, observed FROM connection_observation WHERE connection_id IN ("
+    });
     let mut ids = sql.separated(",");
     let mut by_id = std::collections::HashMap::with_capacity(rows.len());
     for row in rows {
@@ -49,7 +62,7 @@ async fn attach_history(
         by_id.insert(row.id, row);
     }
     let observations = sql
-        .push(") ORDER BY connection_id, observed")
+        .push(") ORDER BY 1, 3")
         .build_query_as::<(i64, String, i64)>()
         .fetch_all(db)
         .await?;
@@ -65,9 +78,14 @@ async fn attach_history(
 }
 
 fn selection(q: &ReadNetworkConnections, floor: i64, removed: bool) -> QueryBuilder<Sqlite> {
-    let mut sql = QueryBuilder::<Sqlite>::new(if removed { "SELECT id" } else { "SELECT *" });
-    sql.push(" FROM connection WHERE revision >= ")
-        .push_bind(floor);
+    let mut sql = QueryBuilder::<Sqlite>::new(if q.connection_events {
+        "SELECT revision AS id, * FROM connection_event"
+    } else if removed {
+        "SELECT id FROM connection"
+    } else {
+        "SELECT * FROM connection"
+    });
+    sql.push(" WHERE revision >= ").push_bind(floor);
     if let Some(before) = q.before {
         sql.push(" AND revision < ").push_bind(before);
     }
@@ -82,7 +100,10 @@ fn selection(q: &ReadNetworkConnections, floor: i64, removed: bool) -> QueryBuil
         sql.push(" AND direction_unknown IS NOT 1 AND direction = ")
             .push_bind(&q.direction);
     }
-    if q.include_history && matches!(q.status.as_str(), "pending" | "established" | "unreplied") {
+    if !q.connection_events
+        && q.include_history
+        && matches!(q.status.as_str(), "pending" | "established" | "unreplied")
+    {
         sql.push(" AND (status = ").push_bind(&q.status)
             .push(" OR EXISTS (SELECT 1 FROM connection_observation WHERE connection_id = connection.id AND status = ")
             .push_bind(&q.status).push(")");
@@ -141,11 +162,13 @@ fn selection(q: &ReadNetworkConnections, floor: i64, removed: bool) -> QueryBuil
     }
     // Read live changes from the cursor forward so a burst cannot skip a
     // connection or force the client to discard pages it has already loaded.
-    sql.push(if q.include_history && q.after.is_some() {
-        " ORDER BY revision ASC LIMIT "
-    } else {
-        " ORDER BY revision DESC LIMIT "
-    })
+    sql.push(
+        if (q.connection_events || q.include_history) && q.after.is_some() {
+            " ORDER BY revision ASC LIMIT "
+        } else {
+            " ORDER BY revision DESC LIMIT "
+        },
+    )
     .push_bind((CONNECTION_LIMIT + 1) as i64);
     sql
 }
@@ -155,17 +178,17 @@ pub(super) async fn read(
     mut q: ReadNetworkConnections,
 ) -> Result<NetworkConnections, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let mut revision: i64 = sqlx::query_scalar("SELECT coalesce(max(revision),0) FROM connection")
-        .fetch_one(&mut *tx)
-        .await?;
-    let oldest: i64 = sqlx::query_scalar("SELECT coalesce(min(revision),0) FROM connection")
-        .fetch_one(&mut *tx)
-        .await?;
+    let (oldest, mut revision): (i64,i64) = sqlx::query_as(if q.connection_events {
+        "SELECT coalesce((SELECT min(revision) FROM connection_event),0), coalesce((SELECT max(revision) FROM connection_event),0)"
+    } else {
+        "SELECT coalesce((SELECT min(revision) FROM connection),0), coalesce((SELECT max(revision) FROM connection),0)"
+    }).fetch_one(&mut *tx).await?;
     let floor =
         oldest.max(chrono::Utc::now().timestamp_micros() - i64::from(q.seconds) * 1_000_000);
     // Status transitions can remove a displayed row. Keep removals bounded
     // and read them in the same snapshot as the page and high-water mark.
-    let mut removed = if !q.include_history
+    let mut removed = if !q.connection_events
+        && !q.include_history
         && q.after.is_some()
         && matches!(q.status.as_str(), "pending" | "established" | "unreplied")
     {
@@ -177,7 +200,8 @@ pub(super) async fn read(
         Vec::new()
     };
     let mut reset = q.after.is_some_and(|a| a > revision) || removed.len() > CONNECTION_LIMIT;
-    if let Some(after) = q.after
+    if !q.connection_events
+        && let Some(after) = q.after
         && (!q.direction.is_empty() || q.search.trim().parse::<u16>().is_ok())
     {
         let corrected: i64 = sqlx::query_scalar("SELECT direction_revision FROM retention")
@@ -191,12 +215,12 @@ pub(super) async fn read(
     }
     let mut result = selection(&q, floor, false)
         .build()
-        .try_map(connection)
+        .try_map(|row| connection(row, q.connection_events))
         .fetch_all(&mut *tx)
         .await?;
     let mut more = result.len() > CONNECTION_LIMIT;
     result.truncate(CONNECTION_LIMIT);
-    if q.include_history && q.after.is_some() {
+    if (q.connection_events || q.include_history) && q.after.is_some() {
         result.reverse();
         if more {
             // Advance only through delivered changes. The older-page cursor
@@ -209,7 +233,7 @@ pub(super) async fn read(
         removed.clear();
     }
     if q.include_history {
-        attach_history(&mut tx, &mut result).await?;
+        attach_history(&mut tx, &mut result, q.connection_events).await?;
     }
     tx.commit().await?;
     Ok(NetworkConnections {

@@ -10,8 +10,8 @@ use bollard::{
         NetworkingConfig,
     },
     query_parameters::{
-        CreateContainerOptionsBuilder, RemoveContainerOptionsBuilder, RemoveImageOptionsBuilder,
-        RenameContainerOptionsBuilder,
+        CreateContainerOptionsBuilder, ListContainersOptions, RemoveContainerOptionsBuilder,
+        RemoveImageOptionsBuilder, RenameContainerOptionsBuilder,
     },
 };
 use nodeye_agent::protocol::{
@@ -369,22 +369,47 @@ pub(crate) async fn replace<F: Future<Output = ()>>(
 async fn cleanup_image(client: &Docker, image: &str, expires: Instant) -> &'static str {
     let deadline = expires.min(Instant::now() + IMAGE_CLEANUP_BUDGET);
     let cleanup = time::timeout_at(deadline, async {
-        let inspected = client.inspect_image(image).await?;
-        if inspected
-            .repo_tags
-            .iter()
-            .flatten()
-            .any(|tag| !tag.is_empty() && tag != "<none>:<none>")
-        {
-            return Ok("Kept the tagged image.");
-        }
-        // Let Docker check for container references at deletion time. Restrict
-        // cleanup to this image ID and leave its untagged parents alone.
-        let options = RemoveImageOptionsBuilder::new()
-            .force(false)
-            .noprune(true)
-            .build();
-        let removed = client.remove_image(image, Some(options), None).await?;
+        // Always target the old ID. Its former tag may now point to the replacement.
+        let remove = |force| {
+            let options = RemoveImageOptionsBuilder::new()
+                .force(force)
+                .noprune(true)
+                .build();
+            client.remove_image(image, Some(options), None)
+        };
+        let removed = match remove(false).await {
+            Err(Error::DockerResponseServerError {
+                status_code: 409, ..
+            }) => {
+                // Multiple tags can cause a conflict even on an unused image.
+                // Force bypasses Docker's stopped-container check, so check all
+                // containers by image ID before retrying.
+                let users = client
+                    .list_containers(Some(ListContainersOptions {
+                        all: true,
+                        filters: Some([("ancestor".into(), vec![image.to_owned()])].into()),
+                        ..Default::default()
+                    }))
+                    .await;
+                let Ok(users) = users else {
+                    return Ok("Image removal unconfirmed.");
+                };
+                if users
+                    .iter()
+                    .any(|container| container.image_id.as_deref() == Some(image))
+                {
+                    return Ok("Old image in use.");
+                }
+                if users
+                    .iter()
+                    .any(|container| container.image_id.as_deref().is_none_or(str::is_empty))
+                {
+                    return Ok("Image removal unconfirmed.");
+                }
+                remove(true).await?
+            }
+            result => result?,
+        };
         Ok(if removed.iter().any(|item| item.deleted.is_some()) {
             "Removed the old image."
         } else {
@@ -399,7 +424,7 @@ async fn cleanup_image(client: &Docker, image: &str, expires: Instant) -> &'stat
         })) => "Old image already removed.",
         Ok(Err(Error::DockerResponseServerError {
             status_code: 409, ..
-        })) => "Kept the old image due to a Docker conflict.",
+        })) => "Image removal conflict.",
         Ok(Err(_)) => "Image removal unconfirmed.",
         Err(_) => "Image cleanup timed out.",
     }
@@ -632,9 +657,9 @@ mod tests {
         replacement_removed: bool,
         original_removed: bool,
         replacement_runs: bool,
-        image_tags: Vec<&'static str>,
         image_removal_status: StatusCode,
-        image_removal_requested: bool,
+        image_users: Vec<serde_json::Value>,
+        image_removal_forces: Vec<bool>,
     }
 
     impl DockerFixture {
@@ -666,22 +691,33 @@ mod tests {
             (Method::GET, "/images/example:latest/json") => {
                 (StatusCode::OK, json!({"Id": "sha256:pulled"}).to_string())
             }
-            (Method::GET, "/images/sha256:original/json") => (
-                StatusCode::OK,
-                json!({"Id": ORIGINAL_IMAGE, "RepoTags": fixture.image_tags}).to_string(),
-            ),
+            (Method::GET, "/containers/json") => {
+                let params = url::form_urlencoded::parse(uri.query().unwrap().as_bytes())
+                    .collect::<std::collections::HashMap<_, _>>();
+                assert_eq!(params["all"], "true");
+                assert_eq!(
+                    params["filters"],
+                    json!({"ancestor": [ORIGINAL_IMAGE]}).to_string()
+                );
+                (StatusCode::OK, json!(fixture.image_users).to_string())
+            }
             (Method::DELETE, "/images/sha256:original") => {
                 assert!(fixture.original_removed);
                 let query = uri.query().unwrap();
-                assert!(query.split('&').any(|option| option == "force=false"));
+                let force = query.split('&').any(|option| option == "force=true");
                 assert!(query.split('&').any(|option| option == "noprune=true"));
-                fixture.image_removal_requested = true;
-                let response = if fixture.image_removal_status == StatusCode::OK {
+                fixture.image_removal_forces.push(force);
+                let status = if force {
+                    StatusCode::OK
+                } else {
+                    fixture.image_removal_status
+                };
+                let response = if status == StatusCode::OK {
                     json!([{"Deleted": ORIGINAL_IMAGE}])
                 } else {
                     json!({"message": "image removal refused"})
                 };
-                (fixture.image_removal_status, response.to_string())
+                (status, response.to_string())
             }
             (Method::GET, "/containers/original/json") => {
                 (StatusCode::OK, fixture.original().to_string())
@@ -810,7 +846,7 @@ mod tests {
         assert!(restored.original_running);
         assert_eq!(restored.replacement_removed, !block_create);
         assert!(!restored.original_removed);
-        assert!(!restored.image_removal_requested);
+        assert!(restored.image_removal_forces.is_empty());
     }
 
     #[test]
@@ -934,24 +970,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replacement_succeeds_when_image_cleanup_keeps_the_superseded_image() {
-        for (image_tags, image_removal_status, deletion_attempted, message) in [
+    async fn replacement_removes_unused_tagged_images_and_respects_other_containers() {
+        for (image_removal_status, image_users, attempts, message) in [
             (
-                vec![],
-                StatusCode::CONFLICT,
-                true,
-                "Kept the old image due to a Docker conflict.",
-            ),
-            (
-                vec!["example:previous"],
                 StatusCode::OK,
-                false,
-                "Kept the tagged image.",
+                vec![],
+                vec![false],
+                "Removed the old image.",
             ),
             (
+                StatusCode::CONFLICT,
                 vec![],
+                vec![false, true],
+                "Removed the old image.",
+            ),
+            (
+                StatusCode::CONFLICT,
+                vec![json!({"ImageID": ORIGINAL_IMAGE, "State": "running"})],
+                vec![false],
+                "Old image in use.",
+            ),
+            (
+                StatusCode::CONFLICT,
+                vec![json!({"ImageID": ORIGINAL_IMAGE, "State": "exited"})],
+                vec![false],
+                "Old image in use.",
+            ),
+            (
+                StatusCode::CONFLICT,
+                vec![json!({"State": "exited"})],
+                vec![false],
+                "Image removal unconfirmed.",
+            ),
+            (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                true,
+                vec![],
+                vec![false],
                 "Image removal unconfirmed.",
             ),
         ] {
@@ -965,8 +1019,8 @@ mod tests {
                 name: "/service".into(),
                 original_running: true,
                 replacement_runs: true,
-                image_tags,
                 image_removal_status,
+                image_users,
                 ..Default::default()
             }));
             let router = Router::new()
@@ -997,10 +1051,7 @@ mod tests {
             assert_eq!(outcome.outcome(), OperationOutcome::Succeeded);
             assert!(outcome.error.is_none());
             assert!(messages.ends_with(&["Cleaning up the old image", message]));
-            assert_eq!(
-                fixture.lock().await.image_removal_requested,
-                deletion_attempted
-            );
+            assert_eq!(fixture.lock().await.image_removal_forces, attempts);
             server.abort();
         }
     }
@@ -1064,7 +1115,7 @@ mod tests {
             assert_eq!(state.worker_image.take().as_deref(), Some(expected));
             assert_eq!(outcome.outcome(), OperationOutcome::Failed);
             assert!(state.original_running);
-            assert!(!state.image_removal_requested);
+            assert!(state.image_removal_forces.is_empty());
         }
         daemon.abort();
     }
@@ -1175,7 +1226,7 @@ mod tests {
         );
         assert_eq!(result.outcome(), OperationOutcome::Succeeded);
         assert_eq!(result.replacement_docker_id.as_deref(), Some("replacement"));
-        assert!(fixture.lock().await.image_removal_requested);
+        assert_eq!(fixture.lock().await.image_removal_forces, [false]);
         daemon.abort();
     }
 }

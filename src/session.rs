@@ -108,6 +108,7 @@ pub async fn run(
         Capability::AgentDataSnapshot,
         Capability::NetworkConnections,
         Capability::ConnectionHistory,
+        Capability::ConnectionEvents,
         Capability::StorageDirectory,
         Capability::ProgressiveStorage,
         Capability::HostProcessNameSort,

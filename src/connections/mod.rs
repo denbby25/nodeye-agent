@@ -89,6 +89,25 @@ impl Connections {
     async fn prune_to_limit(&self, now: i64, limit: i64) -> Result<u64, sqlx::Error> {
         let Some(pool) = &self.pool else { return Ok(0) };
         let mut tx = pool.begin().await?;
+        let expired_events = sqlx::query(
+            "DELETE FROM connection_event WHERE revision IN (
+              SELECT revision FROM connection_event WHERE revision < ? ORDER BY revision LIMIT 1000
+            )",
+        )
+        .bind(now - RETENTION)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        let excess_events = sqlx::query(
+            "DELETE FROM connection_event WHERE revision IN (
+              SELECT revision FROM connection_event ORDER BY revision
+              LIMIT (SELECT min(1000,max(0,events-?)) FROM retention)
+            )",
+        )
+        .bind(limit)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
         let mut deleted = sqlx::query(
             "DELETE FROM connection WHERE revision IN
             (SELECT revision FROM connection WHERE revision < ? ORDER BY revision LIMIT 1000)",
@@ -108,6 +127,7 @@ impl Connections {
         .await?
         .rows_affected();
         tx.commit().await?;
+        deleted = deleted.max(expired_events + excess_events);
         if deleted > 0 {
             self.marker.fetch_add(1, Ordering::Relaxed);
         }
@@ -174,6 +194,10 @@ impl Connections {
         writer.revision = sqlx::query_scalar("SELECT coalesce(max(revision),0) FROM connection")
             .fetch_one(pool)
             .await?;
+        writer.event_revision =
+            sqlx::query_scalar("SELECT coalesce(max(revision),0) FROM connection_event")
+                .fetch_one(pool)
+                .await?;
         let mut batch = Vec::with_capacity(BATCH_SIZE);
         let second = Duration::from_secs(1);
         let mut flush = interval_at(Instant::now() + second, second);
@@ -195,10 +219,11 @@ impl Connections {
                     }
                 }
             }
-            let previous = writer.revision;
+            let previous = writer.revision.max(writer.event_revision);
             writer.apply(pool, &batch).await?;
-            if previous != writer.revision {
-                self.marker.store(writer.revision, Ordering::Relaxed);
+            let latest = writer.revision.max(writer.event_revision);
+            if previous != latest {
+                self.marker.store(latest, Ordering::Relaxed);
             }
             if batch.iter().any(|e| matches!(e, history::Event::End(_)))
                 && self.collection.load(Ordering::Relaxed) != ConnectionCollection::Active as i32
