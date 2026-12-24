@@ -10,7 +10,8 @@ use bollard::{
         NetworkingConfig,
     },
     query_parameters::{
-        CreateContainerOptionsBuilder, RemoveContainerOptionsBuilder, RenameContainerOptionsBuilder,
+        CreateContainerOptionsBuilder, RemoveContainerOptionsBuilder, RemoveImageOptionsBuilder,
+        RenameContainerOptionsBuilder,
     },
 };
 use nodeye_agent::protocol::{
@@ -26,6 +27,7 @@ mod worker;
 pub(crate) use worker::{WORKER_COMMAND, launch, wait_for_result, worker_main};
 
 const RECOVERY_BUDGET: Duration = Duration::from_secs(30);
+const IMAGE_CLEANUP_BUDGET: Duration = Duration::from_secs(5);
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Replacement {
@@ -343,13 +345,63 @@ pub(crate) async fn replace<F: Future<Output = ()>>(
     // even if cleanup of the stopped original fails.
     let cleanup = time::timeout_at(expires, client.remove_container(target, None)).await;
     let mut outcome = success();
-    if !matches!(cleanup, Ok(Ok(()))) {
+    let cleanup_message = if !matches!(cleanup, Ok(Ok(()))) {
         outcome.error =
             failed("Docker did not confirm removal of the stopped original container.").error;
-    }
+        "Image cleanup skipped because Docker did not confirm removal of the original container."
+    } else {
+        match plan.original_image.as_deref() {
+            Some(image) if image != plan.pulled_image => {
+                step(OperationPhase::Removing, "Cleaning up the superseded image").await;
+                cleanup_image(client, image, expires).await
+            }
+            Some(_) => "Image cleanup skipped because the replacement uses the same image.",
+            None => "Image cleanup skipped because the original image ID is unavailable.",
+        }
+    };
+    step(OperationPhase::Removing, cleanup_message).await;
     OperationResult {
         replacement_docker_id: replacement,
         ..outcome
+    }
+}
+
+async fn cleanup_image(client: &Docker, image: &str, expires: Instant) -> &'static str {
+    let deadline = expires.min(Instant::now() + IMAGE_CLEANUP_BUDGET);
+    let cleanup = time::timeout_at(deadline, async {
+        let inspected = client.inspect_image(image).await?;
+        if inspected
+            .repo_tags
+            .iter()
+            .flatten()
+            .any(|tag| !tag.is_empty() && tag != "<none>:<none>")
+        {
+            return Ok("Kept the superseded image because it still has a tag.");
+        }
+        // Let Docker check for container references at deletion time. Restrict
+        // cleanup to this image ID and leave its untagged parents alone.
+        let options = RemoveImageOptionsBuilder::new()
+            .force(false)
+            .noprune(true)
+            .build();
+        let removed = client.remove_image(image, Some(options), None).await?;
+        Ok(if removed.iter().any(|item| item.deleted.is_some()) {
+            "Removed the superseded image."
+        } else {
+            "Docker did not confirm removal of the superseded image."
+        })
+    })
+    .await;
+    match cleanup {
+        Ok(Ok(message)) => message,
+        Ok(Err(Error::DockerResponseServerError {
+            status_code: 404, ..
+        })) => "The superseded image was already gone.",
+        Ok(Err(Error::DockerResponseServerError {
+            status_code: 409, ..
+        })) => "Kept the superseded image because Docker reports it is still in use or referenced.",
+        Ok(Err(_)) => "Docker could not confirm removal of the superseded image.",
+        Err(_) => "Image cleanup timed out before Docker confirmed removal.",
     }
 }
 
@@ -567,7 +619,9 @@ mod tests {
     use crate::repository::Repository;
 
     const ORIGINAL: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const ORIGINAL_IMAGE: &str = "sha256:original";
 
+    #[derive(Default)]
     struct DockerFixture {
         name: String,
         original_running: bool,
@@ -576,12 +630,15 @@ mod tests {
         replacement_removed: bool,
         original_removed: bool,
         replacement_runs: bool,
+        image_tags: Vec<&'static str>,
+        image_removal_status: StatusCode,
+        image_removal_requested: bool,
     }
 
     impl DockerFixture {
         fn original(&self) -> serde_json::Value {
             json!({
-                "Id": ORIGINAL, "Name": self.name,
+                "Id": ORIGINAL, "Name": self.name, "Image": ORIGINAL_IMAGE,
                 "Config": {"Image": "example:latest"}, "HostConfig": {},
                 "State": {"Running": self.original_running, "ExitCode": 0}
             })
@@ -602,6 +659,23 @@ mod tests {
         match (method, path.as_str()) {
             (Method::POST, "/images/create") => {
                 (StatusCode::OK, "{\"status\":\"Pulled\"}\n".into())
+            }
+            (Method::GET, "/images/sha256:original/json") => (
+                StatusCode::OK,
+                json!({"Id": ORIGINAL_IMAGE, "RepoTags": fixture.image_tags}).to_string(),
+            ),
+            (Method::DELETE, "/images/sha256:original") => {
+                assert!(fixture.original_removed);
+                let query = uri.query().unwrap();
+                assert!(query.split('&').any(|option| option == "force=false"));
+                assert!(query.split('&').any(|option| option == "noprune=true"));
+                fixture.image_removal_requested = true;
+                let response = if fixture.image_removal_status == StatusCode::OK {
+                    json!([{"Deleted": ORIGINAL_IMAGE}])
+                } else {
+                    json!({"message": "image removal refused"})
+                };
+                (fixture.image_removal_status, response.to_string())
             }
             (Method::GET, "/containers/original/json") => {
                 (StatusCode::OK, fixture.original().to_string())
@@ -672,10 +746,7 @@ mod tests {
             name: "/service".into(),
             original_running: true,
             block_create,
-            create_requested: false,
-            replacement_removed: false,
-            original_removed: false,
-            replacement_runs: false,
+            ..Default::default()
         }));
         let router = Router::new()
             .fallback(docker_request)
@@ -685,7 +756,7 @@ mod tests {
         let plan = Replacement {
             name: "service".into(),
             reference: "example:latest".into(),
-            original_image: None,
+            original_image: Some(ORIGINAL_IMAGE.into()),
             pulled_image: "sha256:pulled".into(),
             running: true,
             start: true,
@@ -714,6 +785,7 @@ mod tests {
         assert!(restored.original_running);
         assert_eq!(restored.replacement_removed, !block_create);
         assert!(!restored.original_removed);
+        assert!(!restored.image_removal_requested);
     }
 
     #[test]
@@ -837,6 +909,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replacement_succeeds_when_image_cleanup_keeps_the_superseded_image() {
+        for (image_tags, image_removal_status, deletion_attempted, message) in [
+            (
+                vec![],
+                StatusCode::CONFLICT,
+                true,
+                "Kept the superseded image because Docker reports it is still in use or referenced.",
+            ),
+            (
+                vec!["example:previous"],
+                StatusCode::OK,
+                false,
+                "Kept the superseded image because it still has a tag.",
+            ),
+            (
+                vec![],
+                StatusCode::INTERNAL_SERVER_ERROR,
+                true,
+                "Docker could not confirm removal of the superseded image.",
+            ),
+        ] {
+            let directory = tempfile::tempdir_in("/tmp").unwrap();
+            let socket = directory.path().join("docker.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let client =
+                Docker::connect_with_unix(socket.to_str().unwrap(), 30, API_DEFAULT_VERSION)
+                    .unwrap();
+            let fixture = Arc::new(Mutex::new(DockerFixture {
+                name: "/service".into(),
+                original_running: true,
+                replacement_runs: true,
+                image_tags,
+                image_removal_status,
+                ..Default::default()
+            }));
+            let router = Router::new()
+                .fallback(docker_request)
+                .with_state(fixture.clone());
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let plan = Replacement {
+                name: "service".into(),
+                reference: "example:latest".into(),
+                original_image: Some(ORIGINAL_IMAGE.into()),
+                pulled_image: "sha256:pulled".into(),
+                running: true,
+                start: true,
+                self_update: false,
+            };
+            let mut messages = Vec::new();
+            let outcome = replace(
+                &client,
+                ORIGINAL,
+                plan,
+                |_, message| {
+                    messages.push(message);
+                    std::future::ready(())
+                },
+                Instant::now() + RECOVERY_BUDGET + Duration::from_secs(15),
+            )
+            .await;
+            assert_eq!(outcome.outcome(), OperationOutcome::Succeeded);
+            assert!(outcome.error.is_none());
+            assert!(messages.ends_with(&["Cleaning up the superseded image", message]));
+            assert_eq!(
+                fixture.lock().await.image_removal_requested,
+                deletion_attempted
+            );
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
     async fn detached_worker_records_self_update_for_the_next_agent_process() {
         let directory = tempfile::tempdir_in("/tmp").unwrap();
         let socket = directory.path().join("docker.sock");
@@ -844,11 +988,8 @@ mod tests {
         let fixture = Arc::new(Mutex::new(DockerFixture {
             name: "/service".into(),
             original_running: true,
-            block_create: false,
-            create_requested: false,
-            replacement_removed: false,
-            original_removed: false,
             replacement_runs: true,
+            ..Default::default()
         }));
         let router = Router::new()
             .fallback(docker_request)
@@ -880,7 +1021,7 @@ mod tests {
             plan: Replacement {
                 name: "service".into(),
                 reference: "example:latest".into(),
-                original_image: None,
+                original_image: Some(ORIGINAL_IMAGE.into()),
                 pulled_image: "sha256:pulled".into(),
                 running: true,
                 start: true,
@@ -939,11 +1080,13 @@ mod tests {
                 (5, "Creating the replacement container".into()),
                 (6, "Starting the replacement container".into()),
                 (7, "Checking the replacement container state".into()),
+                (8, "Cleaning up the superseded image".into()),
+                (9, "Removed the superseded image.".into()),
             ]
         );
         assert_eq!(result.outcome(), OperationOutcome::Succeeded);
         assert_eq!(result.replacement_docker_id.as_deref(), Some("replacement"));
-        assert!(fixture.lock().await.original_removed);
+        assert!(fixture.lock().await.image_removal_requested);
         daemon.abort();
     }
 }
