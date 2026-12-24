@@ -43,7 +43,7 @@ pub(crate) struct Replacement {
 pub(crate) async fn prepare(
     client: &Docker,
     request: &ExecuteContainerOperation,
-    current: ContainerInspectResponse,
+    current: &ContainerInspectResponse,
     self_update: bool,
     reporter: &mut Reporter<'_>,
     expires: Instant,
@@ -51,8 +51,8 @@ pub(crate) async fn prepare(
     let target = request.expected_docker_id.as_str();
     let automatic = request.automatic;
     let pull = request.action() == ContainerAction::PullAndRecreateRunning;
-    let name = container_name(&current).ok_or_else(unsupported)?;
-    let body = replacement_config(&current).ok_or_else(unsupported)?;
+    let name = container_name(current).ok_or_else(unsupported)?;
+    let body = replacement_config(current).ok_or_else(unsupported)?;
     let image = body
         .image
         .as_deref()
@@ -625,6 +625,8 @@ mod tests {
     struct DockerFixture {
         name: String,
         original_running: bool,
+        mounts: Vec<serde_json::Value>,
+        worker_image: Option<String>,
         block_create: bool,
         create_requested: bool,
         replacement_removed: bool,
@@ -639,7 +641,7 @@ mod tests {
         fn original(&self) -> serde_json::Value {
             json!({
                 "Id": ORIGINAL, "Name": self.name, "Image": ORIGINAL_IMAGE,
-                "Config": {"Image": "example:latest"}, "HostConfig": {},
+                "Config": {"Image": "example:latest"}, "HostConfig": {}, "Mounts": self.mounts,
                 "State": {"Running": self.original_running, "ExitCode": 0}
             })
         }
@@ -649,6 +651,7 @@ mod tests {
         State(fixture): State<Arc<Mutex<DockerFixture>>>,
         method: Method,
         uri: Uri,
+        body: axum::body::Bytes,
     ) -> impl IntoResponse {
         let mut fixture = fixture.lock().await;
         let empty = (StatusCode::NO_CONTENT, String::new());
@@ -659,6 +662,9 @@ mod tests {
         match (method, path.as_str()) {
             (Method::POST, "/images/create") => {
                 (StatusCode::OK, "{\"status\":\"Pulled\"}\n".into())
+            }
+            (Method::GET, "/images/example:latest/json") => {
+                (StatusCode::OK, json!({"Id": "sha256:pulled"}).to_string())
             }
             (Method::GET, "/images/sha256:original/json") => (
                 StatusCode::OK,
@@ -680,6 +686,12 @@ mod tests {
             (Method::GET, "/containers/original/json") => {
                 (StatusCode::OK, fixture.original().to_string())
             }
+            (Method::GET, "/containers/agent/json") => (
+                StatusCode::OK,
+                json!({"Id": "agent", "Image": "sha256:agent", "Config": {},
+                    "HostConfig": {}, "Mounts": fixture.mounts})
+                .to_string(),
+            ),
             (Method::POST, "/containers/original/stop") => {
                 fixture.original_running = false;
                 empty
@@ -693,6 +705,19 @@ mod tests {
                 assert!(!fixture.original_running);
                 fixture.original_removed = true;
                 empty
+            }
+            (Method::POST, "/containers/create")
+                if uri
+                    .query()
+                    .is_some_and(|q| q.starts_with("name=nodeye-recreate-")) =>
+            {
+                let config: ContainerCreateBody = serde_json::from_slice(&body).unwrap();
+                fixture.worker_image = config.image;
+                // Reject the worker before handoff. The original must stay up.
+                (
+                    StatusCode::BAD_REQUEST,
+                    json!({"message": "worker unavailable"}).to_string(),
+                )
             }
             (Method::POST, "/containers/create") => {
                 assert!(!fixture.original_running);
@@ -868,7 +893,7 @@ mod tests {
             let result = prepare(
                 &client,
                 &request,
-                serde_json::from_value(current.clone()).unwrap(),
+                &serde_json::from_value(current.clone()).unwrap(),
                 false,
                 &mut reporter,
                 Instant::now() + Duration::from_secs(90),
@@ -978,6 +1003,70 @@ mod tests {
             );
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn only_self_replacements_start_the_worker_from_the_prepared_image() {
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = directory.path().join("docker.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let client =
+            Docker::connect_with_unix(socket.to_str().unwrap(), 30, API_DEFAULT_VERSION).unwrap();
+        let agent = Repository::open(&directory.path().join("agent.sqlite3"), 30)
+            .await
+            .unwrap();
+        let fixture = Arc::new(Mutex::new(DockerFixture {
+            name: "/nodeye-agent".into(),
+            original_running: true,
+            mounts: vec![
+                json!({"Type": "volume", "Name": "data", "Destination": directory.path(), "RW": true}),
+                json!({"Type": "bind", "Source": "/var/run/docker.sock", "Destination": socket}),
+            ],
+            ..Default::default()
+        }));
+        let router = Router::new()
+            .fallback(docker_request)
+            .with_state(fixture.clone());
+        let daemon = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        for (owner, action, expected) in [
+            (
+                ORIGINAL,
+                ContainerAction::PullAndRecreateRunning,
+                "sha256:pulled",
+            ),
+            (ORIGINAL, ContainerAction::RecreateLocal, "sha256:pulled"),
+            ("agent", ContainerAction::RecreateLocal, "sha256:agent"),
+        ] {
+            let id = Uuid::new_v4();
+            let request = ExecuteContainerOperation {
+                operation_id: id.to_string(),
+                expected_docker_id: ORIGINAL.into(),
+                action: action.into(),
+                registry_credential: Some(nodeye_agent::protocol::RegistryCredential {
+                    registry: "docker.io".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let (sender, _receiver) = tokio::sync::mpsc::channel(8);
+            let current = client.inspect_container(ORIGINAL, None).await.unwrap();
+            let outcome = launch(
+                &client,
+                &agent,
+                (agent.journal.connect_options().get_filename(), &socket),
+                (owner, id),
+                (&request, current),
+                &mut Reporter::new(&request.operation_id, &sender),
+                Instant::now() + Duration::from_secs(90),
+            )
+            .await;
+            let mut state = fixture.lock().await;
+            assert_eq!(state.worker_image.take().as_deref(), Some(expected));
+            assert_eq!(outcome.outcome(), OperationOutcome::Failed);
+            assert!(state.original_running);
+            assert!(!state.image_removal_requested);
+        }
+        daemon.abort();
     }
 
     #[tokio::test]

@@ -63,6 +63,17 @@ pub(crate) async fn launch(
     let Some(launch_by) = cutoff(expires, RECOVERY_BUDGET + Duration::from_secs(8)) else {
         return timed_out_before_replacement();
     };
+    // A worker running from the old agent image would keep it in use during
+    // cleanup. Only a self-update may run the worker from the prepared image.
+    let prepared = if owner == request.expected_docker_id {
+        match prepare(client, request, &current, true, reporter, expires).await {
+            Ok(Some(plan)) => Some(plan),
+            Ok(None) => return success(),
+            Err(outcome) => return *outcome,
+        }
+    } else {
+        None
+    };
     reporter.step(
         OperationPhase::Recreating,
         "Preparing the replacement worker",
@@ -83,7 +94,10 @@ pub(crate) async fn launch(
         };
         let command = serde_json::to_string(&job).ok()?;
         let body = ContainerCreateBody {
-            image: owner.image,
+            image: prepared
+                .as_ref()
+                .map(|plan| plan.pulled_image.clone())
+                .or(owner.image),
             entrypoint: Some(vec![AGENT_BINARY.into()]),
             cmd: Some(vec![WORKER_COMMAND.into(), command]),
             user: config.user,
@@ -130,21 +144,14 @@ pub(crate) async fn launch(
             return failed("Docker could not start the replacement worker.");
         }
     }
-    // The worker opens Docker while the original agent prepares the image.
-    // It cannot touch the target until the prepared plan is committed to the journal.
-    let plan = match prepare(
-        client,
-        request,
-        current,
-        owner == request.expected_docker_id.as_str(),
-        reporter,
-        expires,
-    )
-    .await
-    {
-        Ok(Some(plan)) => plan,
-        Ok(None) => return success(),
-        Err(outcome) => return *outcome,
+    // For other containers the worker can still start while the agent pulls.
+    let plan = match prepared {
+        Some(plan) => plan,
+        None => match prepare(client, request, &current, false, reporter, expires).await {
+            Ok(Some(plan)) => plan,
+            Ok(None) => return success(),
+            Err(outcome) => return *outcome,
+        },
     };
     let ready = time::timeout_at(launch_by, async {
         loop {

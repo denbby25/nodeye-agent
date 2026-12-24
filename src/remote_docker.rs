@@ -645,7 +645,7 @@ impl RemoteDocker {
                 .await;
             }
             let plan =
-                match recreate::prepare(&client, request, current, self_update, reporter, expires)
+                match recreate::prepare(&client, request, &current, self_update, reporter, expires)
                     .await
                 {
                     Ok(Some(plan)) => plan,
