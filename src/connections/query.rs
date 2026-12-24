@@ -56,15 +56,18 @@ fn selection(q: &ReadNetworkConnections, floor: i64, removed: bool) -> QueryBuil
         .push_bind(&q.status);
     }
     let search = q.search.trim();
-    if let Ok(port) = search.parse::<u16>() {
-        sql.push(" AND (destination_port = ")
-            .push_bind(port)
-            .push(" OR translated_destination_port = ")
-            .push_bind(port)
-            .push(")");
-    } else if !search.is_empty() {
+    if !search.is_empty() {
         let ip = search.parse::<std::net::IpAddr>();
         sql.push(" AND (");
+        let numeric = search.bytes().all(|b| b.is_ascii_digit());
+        let pattern = format!("%{search}%");
+        if numeric {
+            sql.push("destination_port LIKE ")
+                .push_bind(pattern.clone())
+                .push(" OR translated_destination_port LIKE ")
+                .push_bind(pattern.clone())
+                .push(" OR ");
+        }
         for (i, column) in [
             "source",
             "destination",
@@ -79,6 +82,8 @@ fn selection(q: &ReadNetworkConnections, floor: i64, removed: bool) -> QueryBuil
             }
             if let Ok(ip) = ip {
                 sql.push(column).push(" = ").push_bind(ip.to_string());
+            } else if numeric {
+                sql.push(column).push(" LIKE ").push_bind(pattern.clone());
             } else {
                 sql.push("instr(")
                     .push(column)

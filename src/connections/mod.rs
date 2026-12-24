@@ -226,6 +226,23 @@ pub(crate) async fn open(
         .max_connections(2)
         .connect_with(options)
         .await?;
-    sqlx::migrate!("./connection-migrations").run(&pool).await?;
+    let mut migrations = sqlx::migrate!("./connection-migrations");
+    if let Err(error) = migrations.run(&pool).await {
+        // The rollback retired status history and event tracking. Their schemas
+        // are additive, so the original connection table is still usable.
+        if !matches!(error, sqlx::migrate::MigrateError::VersionMissing(3 | 4)) {
+            return Err(error.into());
+        }
+        let versions: Vec<i64> = sqlx::query_scalar("SELECT version FROM _sqlx_migrations")
+            .fetch_all(&pool)
+            .await?;
+        if versions
+            .iter()
+            .any(|&v| !migrations.version_exists(v) && !matches!(v, 3 | 4))
+        {
+            return Err(error.into());
+        }
+        migrations.set_ignore_missing(true).run(&pool).await?;
+    }
     Ok(pool)
 }
