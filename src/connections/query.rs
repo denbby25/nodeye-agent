@@ -20,6 +20,9 @@ fn connection(row: SqliteRow) -> Result<NetworkConnection, sqlx::Error> {
         translated_destination_port: row.try_get("translated_destination_port")?,
         protocol: row.try_get("protocol")?,
         direction: row.try_get("direction")?,
+        direction_unknown: row
+            .try_get::<Option<bool>, _>("direction_unknown")?
+            .unwrap_or(false),
         kernel_state: row.try_get("kernel_state")?,
         status: row.try_get("status")?,
         outcome: row.try_get("outcome")?,
@@ -41,7 +44,8 @@ fn selection(q: &ReadNetworkConnections, floor: i64, removed: bool) -> QueryBuil
         }
     }
     if !q.direction.is_empty() {
-        sql.push(" AND direction = ").push_bind(&q.direction);
+        sql.push(" AND direction_unknown IS NOT 1 AND direction = ")
+            .push_bind(&q.direction);
     }
     if !q.status.is_empty() {
         sql.push(if removed {
@@ -116,6 +120,14 @@ pub(super) async fn read(
         Vec::new()
     };
     let mut reset = q.after.is_some_and(|a| a > revision) || removed.len() > CONNECTION_LIMIT;
+    if let Some(after) = q.after
+        && (!q.direction.is_empty() || q.search.trim().parse::<u16>().is_ok())
+    {
+        let corrected: i64 = sqlx::query_scalar("SELECT direction_revision FROM retention")
+            .fetch_one(&mut *tx)
+            .await?;
+        reset |= corrected > after;
+    }
     if reset {
         q.after = None;
         removed.clear();

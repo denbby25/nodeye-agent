@@ -5,6 +5,8 @@ mod history;
 #[cfg(target_os = "linux")]
 mod netlink;
 mod query;
+#[cfg(any(target_os = "linux", test))]
+mod sockets;
 
 use crate::config::Config;
 use nodeye_agent::protocol::{ConnectionCollection, NetworkConnections, ReadNetworkConnections};

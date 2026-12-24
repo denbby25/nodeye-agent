@@ -2340,7 +2340,7 @@ dependencies = [
 [[package]]
 name = "nodeye-monitoring"
 version = "0.1.2"
-source = "git+https://github.com/denbby25/nodeye-monitoring.git?branch=main#bd71f81a41d40500b72c04a1c8fc72c7e686f687"
+source = "git+https://github.com/denbby25/nodeye-monitoring.git?branch=main#15065437d57b48e9457447d42f68b74178bee441"
 dependencies = [
  "chrono",
  "chrono-tz",
