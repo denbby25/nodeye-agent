@@ -18,7 +18,7 @@ use std::sync::{
 
 #[derive(Default, Clone)]
 pub(crate) struct Connections {
-    pool: Option<SqlitePool>,
+    pub(crate) pool: Option<SqlitePool>,
     collection: Arc<AtomicI32>,
     marker: Arc<AtomicI64>,
 }

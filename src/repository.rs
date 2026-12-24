@@ -1,4 +1,5 @@
 mod activity;
+mod agent_data;
 mod statistics;
 pub(crate) use activity::{PROCESS_SAMPLE_INTERVAL_MILLIS, ProcessReading, ProcessUsage};
 
@@ -21,6 +22,7 @@ pub(crate) struct Repository {
     pub connections: crate::connections::Connections,
     pub events: Option<crate::events::Events>,
     pool: SqlitePool,
+    history_prune: std::sync::Arc<tokio::sync::Mutex<()>>,
     retention_millis: i64,
 }
 
@@ -56,6 +58,7 @@ impl Repository {
             connections: Default::default(),
             events: None,
             pool,
+            history_prune: Default::default(),
             retention_millis,
         })
     }
@@ -144,6 +147,11 @@ impl Repository {
     }
 
     pub async fn prune_result(&self, id: &str) -> Result<Option<DockerPruneResult>, sqlx::Error> {
+        // A running history prune checkpoints each committed batch for crash recovery.
+        // Only return those checkpoints after the worker has stopped.
+        let Ok(_guard) = self.history_prune.try_lock() else {
+            return Ok(None);
+        };
         let result = sqlx::query_scalar::<_, Vec<u8>>(
             "SELECT result FROM docker_prune WHERE id=? AND result IS NOT NULL",
         )

@@ -27,7 +27,7 @@ fn now() -> i64 {
 
 #[derive(Clone)]
 pub(crate) struct Events {
-    db: SqlitePool,
+    pub(crate) db: SqlitePool,
     root: PathBuf,
     zone: chrono_tz::Tz,
     days: u32,

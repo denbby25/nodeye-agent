@@ -266,25 +266,38 @@ impl RemoteDocker {
             request_id: std::mem::take(&mut request.request_id),
             ..Default::default()
         };
+        if request.history_keep_days.is_some() {
+            result.history_rows_removed = Some(0);
+        }
         match self.repository.claim_prune(&result.request_id).await {
             Ok(true) => {}
             Ok(false) => {
                 log::debug!(
-                    "Looking up the existing result for Docker prune {}",
+                    "Looking up the existing result for prune {}",
                     result.request_id
                 );
                 self.report_prune_result(&result.request_id, sender).await;
                 return;
             }
             Err(error) => {
-                log::error!(
-                    "Could not journal Docker prune {}: {error}",
-                    result.request_id
-                );
+                log::error!("Could not journal prune {}: {error}", result.request_id);
                 result.rejection = "The agent could not journal this action.".into();
                 let _ = sender.try_send(prune_frame(result));
                 return;
             }
+        }
+        if request.history_keep_days.is_some() {
+            let sender = sender.clone();
+            let service = self.clone();
+            tokio::spawn(async move {
+                let result = service
+                    .repository
+                    .prune_history(request, result.request_id)
+                    .await;
+                let _ =
+                    time::timeout(Duration::from_secs(2), sender.send(prune_frame(result))).await;
+            });
+            return;
         }
         let Ok(permit) = self.execution.clone().try_acquire_owned() else {
             result.rejection = "Another Docker action is in progress.".into();

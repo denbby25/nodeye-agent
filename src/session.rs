@@ -104,6 +104,7 @@ pub async fn run(
         Capability::HostMetrics,
         Capability::HostProcesses,
         Capability::ActivityHistory,
+        Capability::AgentData,
         Capability::NetworkConnections,
         Capability::StorageDirectory,
         Capability::ProgressiveStorage,

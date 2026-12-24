@@ -264,6 +264,7 @@ impl Repository {
 
     async fn activity(&self, query: Option<Query>) -> Result<Option<Reply>, sqlx::Error> {
         match query {
+            Some(Query::AgentData(_)) => Ok(Some(Reply::AgentData(self.agent_data().await?))),
             Some(Query::ProcessPeaks(request)) => {
                 let span = request.end_millis.checked_sub(request.start_millis);
                 let valid_metric = match request.metric() {
