@@ -1,6 +1,8 @@
-use nodeye_agent::protocol::{NetworkConnection, NetworkConnections, ReadNetworkConnections};
+use nodeye_agent::protocol::{
+    ConnectionObservation, NetworkConnection, NetworkConnections, ReadNetworkConnections,
+};
 use nodeye_monitoring::activity::CONNECTION_LIMIT;
-use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, sqlite::SqliteRow};
+use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection, SqlitePool, sqlite::SqliteRow};
 
 fn connection(row: SqliteRow) -> Result<NetworkConnection, sqlx::Error> {
     let id = row.try_get("id")?;
@@ -26,7 +28,40 @@ fn connection(row: SqliteRow) -> Result<NetworkConnection, sqlx::Error> {
         kernel_state: row.try_get("kernel_state")?,
         status: row.try_get("status")?,
         outcome: row.try_get("outcome")?,
+        history: Vec::new(),
     })
+}
+
+async fn attach_history(
+    db: &mut SqliteConnection,
+    rows: &mut [NetworkConnection],
+) -> Result<(), sqlx::Error> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut sql = QueryBuilder::<Sqlite>::new(
+        "SELECT connection_id, status, observed FROM connection_observation WHERE connection_id IN (",
+    );
+    let mut ids = sql.separated(",");
+    let mut by_id = std::collections::HashMap::with_capacity(rows.len());
+    for row in rows {
+        ids.push_bind(row.id);
+        by_id.insert(row.id, row);
+    }
+    let observations = sql
+        .push(") ORDER BY connection_id, observed")
+        .build_query_as::<(i64, String, i64)>()
+        .fetch_all(db)
+        .await?;
+    for (id, status, observed) in observations {
+        if let Some(row) = by_id.get_mut(&id) {
+            row.history.push(ConnectionObservation {
+                status,
+                observed_millis: observed / 1000,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn selection(q: &ReadNetworkConnections, floor: i64, removed: bool) -> QueryBuilder<Sqlite> {
@@ -47,7 +82,16 @@ fn selection(q: &ReadNetworkConnections, floor: i64, removed: bool) -> QueryBuil
         sql.push(" AND direction_unknown IS NOT 1 AND direction = ")
             .push_bind(&q.direction);
     }
-    if !q.status.is_empty() {
+    if q.include_history && matches!(q.status.as_str(), "pending" | "established" | "unreplied") {
+        sql.push(" AND (status = ").push_bind(&q.status)
+            .push(" OR EXISTS (SELECT 1 FROM connection_observation WHERE connection_id = connection.id AND status = ")
+            .push_bind(&q.status).push(")");
+        if q.status == "established" {
+            // Older connections can have a definitive outcome but no timestamped transitions.
+            sql.push(" OR outcome = 'Established then closed'");
+        }
+        sql.push(")");
+    } else if !q.status.is_empty() {
         sql.push(if removed {
             " AND status <> "
         } else {
@@ -60,8 +104,14 @@ fn selection(q: &ReadNetworkConnections, floor: i64, removed: bool) -> QueryBuil
         sql.push(" AND (destination_port = ")
             .push_bind(port)
             .push(" OR translated_destination_port = ")
-            .push_bind(port)
-            .push(")");
+            .push_bind(port);
+        if q.include_history {
+            sql.push(" OR source_port = ")
+                .push_bind(port)
+                .push(" OR translated_source_port = ")
+                .push_bind(port);
+        }
+        sql.push(")");
     } else if !search.is_empty() {
         let ip = search.parse::<std::net::IpAddr>();
         sql.push(" AND (");
@@ -89,8 +139,14 @@ fn selection(q: &ReadNetworkConnections, floor: i64, removed: bool) -> QueryBuil
         }
         sql.push(")");
     }
-    sql.push(" ORDER BY revision DESC LIMIT ")
-        .push_bind((CONNECTION_LIMIT + 1) as i64);
+    // Read live changes from the cursor forward so a burst cannot skip a
+    // connection or force the client to discard pages it has already loaded.
+    sql.push(if q.include_history && q.after.is_some() {
+        " ORDER BY revision ASC LIMIT "
+    } else {
+        " ORDER BY revision DESC LIMIT "
+    })
+    .push_bind((CONNECTION_LIMIT + 1) as i64);
     sql
 }
 
@@ -99,7 +155,7 @@ pub(super) async fn read(
     mut q: ReadNetworkConnections,
 ) -> Result<NetworkConnections, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    let revision: i64 = sqlx::query_scalar("SELECT coalesce(max(revision),0) FROM connection")
+    let mut revision: i64 = sqlx::query_scalar("SELECT coalesce(max(revision),0) FROM connection")
         .fetch_one(&mut *tx)
         .await?;
     let oldest: i64 = sqlx::query_scalar("SELECT coalesce(min(revision),0) FROM connection")
@@ -109,7 +165,8 @@ pub(super) async fn read(
         oldest.max(chrono::Utc::now().timestamp_micros() - i64::from(q.seconds) * 1_000_000);
     // Status transitions can remove a displayed row. Keep removals bounded
     // and read them in the same snapshot as the page and high-water mark.
-    let mut removed = if q.after.is_some()
+    let mut removed = if !q.include_history
+        && q.after.is_some()
         && matches!(q.status.as_str(), "pending" | "established" | "unreplied")
     {
         selection(&q, floor, true)
@@ -137,15 +194,24 @@ pub(super) async fn read(
         .try_map(connection)
         .fetch_all(&mut *tx)
         .await?;
-    tx.commit().await?;
-    let more = result.len() > CONNECTION_LIMIT;
-    if more && q.after.is_some() {
-        // A full head already contains the newest matching rows. Its last
-        // revision is the next exclusive cursor even after a large burst.
+    let mut more = result.len() > CONNECTION_LIMIT;
+    result.truncate(CONNECTION_LIMIT);
+    if q.include_history && q.after.is_some() {
+        result.reverse();
+        if more {
+            // Advance only through delivered changes. The older-page cursor
+            // still belongs to the original, newest-first history request.
+            revision = result[0].revision;
+            more = false;
+        }
+    } else if more && q.after.is_some() {
         reset = true;
         removed.clear();
     }
-    result.truncate(CONNECTION_LIMIT);
+    if q.include_history {
+        attach_history(&mut tx, &mut result).await?;
+    }
+    tx.commit().await?;
     Ok(NetworkConnections {
         rows: result,
         revision,

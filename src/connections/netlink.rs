@@ -212,7 +212,7 @@ pub(super) fn listen(tx: &mpsc::Sender<Event>) -> io::Result<()> {
                     }
                 }
                 if dumping && id == seq && kind == libc::NLMSG_DONE as u16 {
-                    emit(tx, Event::End)?;
+                    emit(tx, Event::End(chrono::Utc::now().timestamp_micros()))?;
                     dumping = false;
                     deadline = Instant::now() + Duration::from_secs(300);
                 }

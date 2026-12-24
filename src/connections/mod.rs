@@ -161,33 +161,46 @@ impl Connections {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     async fn write_batches(
         &self,
         pool: &SqlitePool,
         mut rx: tokio::sync::mpsc::Receiver<history::Event>,
     ) -> Result<(), sqlx::Error> {
+        use tokio::time::{Duration, Instant, MissedTickBehavior, interval_at};
+
+        const BATCH_SIZE: usize = 256;
         let mut writer = history::Writer::new(self.history_start.clone());
         writer.revision = sqlx::query_scalar("SELECT coalesce(max(revision),0) FROM connection")
             .fetch_one(pool)
             .await?;
-        let mut batch = Vec::with_capacity(256);
-        while let Some(first) = rx.recv().await {
-            batch.push(first);
-            if rx.len() < 255 {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-            while batch.len() < 256
-                && let Ok(event) = rx.try_recv()
-            {
-                batch.push(event);
+        let mut batch = Vec::with_capacity(BATCH_SIZE);
+        let second = Duration::from_secs(1);
+        let mut flush = interval_at(Instant::now() + second, second);
+        flush.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            let remaining = BATCH_SIZE - batch.len();
+            tokio::select! {
+                count = rx.recv_many(&mut batch, remaining) => {
+                    if count == 0 && batch.is_empty() {
+                        break;
+                    }
+                    if count > 0 && batch.len() < BATCH_SIZE {
+                        continue;
+                    }
+                }
+                _ = flush.tick() => {
+                    if batch.is_empty() {
+                        continue;
+                    }
+                }
             }
             let previous = writer.revision;
             writer.apply(pool, &batch).await?;
             if previous != writer.revision {
                 self.marker.store(writer.revision, Ordering::Relaxed);
             }
-            if batch.iter().any(|e| matches!(e, history::Event::End))
+            if batch.iter().any(|e| matches!(e, history::Event::End(_)))
                 && self.collection.load(Ordering::Relaxed) != ConnectionCollection::Active as i32
             {
                 self.set_collection(ConnectionCollection::Active);

@@ -11,7 +11,7 @@ use std::{
 pub(super) enum Event {
     Begin,
     Observed(Flow, &'static str, i64),
-    End,
+    End(i64),
 }
 
 #[derive(Default)]
@@ -208,8 +208,7 @@ impl Writer {
                         self.observe(&mut tx, flow, direction, *now).await?;
                     }
                 }
-                Event::End => {
-                    let now = chrono::Utc::now().timestamp_micros();
+                Event::End(now) => {
                     for (i, id) in std::mem::take(&mut self.missing).into_iter().enumerate() {
                         if i > 0 && i % 256 == 0 {
                             tx.commit().await?;
@@ -221,7 +220,7 @@ impl Writer {
                                 WHEN 'pending' THEN 'Inconclusive' ELSE outcome END,
                             status=CASE WHEN status IN ('pending','established') THEN 'closed' ELSE status END
                             WHERE id=? AND flow IS NOT NULL")
-                            .bind(self.advance(now)).bind(id).execute(&mut *tx).await?;
+                            .bind(self.advance(*now)).bind(id).execute(&mut *tx).await?;
                     }
                 }
             }
@@ -611,13 +610,163 @@ mod tests {
             "established"
         );
         writer
-            .apply(&db, &[Event::Begin, Event::End])
+            .apply(
+                &db,
+                &[
+                    Event::Begin,
+                    Event::End(chrono::Utc::now().timestamp_micros()),
+                ],
+            )
             .await
             .unwrap();
         assert_eq!(
             query::read(&db, recent()).await.unwrap().rows[0].status,
             "closed"
         );
+    }
+
+    #[tokio::test]
+    async fn writer_flushes_partial_batches_on_the_clock_and_full_batches_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(&dir.path().join("history")).await.unwrap();
+        let connections = Connections::default();
+        let (tx, rx) = tokio::sync::mpsc::channel(512);
+        let now = chrono::Utc::now().timestamp_micros();
+        let produce = async {
+            tx.send(event(1, 1, now)).await.unwrap();
+            // No second arrival or channel close should be necessary to commit.
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while connections.revision() == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(query::read(&db, recent()).await.unwrap().rows.len(), 1);
+            for id in 2..=258 {
+                tx.send(event(id, 1, now)).await.unwrap();
+            }
+            drop(tx);
+        };
+        let (result, ()) = tokio::join!(connections.write_batches(&db, rx), produce);
+        result.unwrap();
+        let mut seen = HashSet::new();
+        let mut after = now;
+        loop {
+            let page = query::read(
+                &db,
+                ReadNetworkConnections {
+                    include_history: true,
+                    after: Some(after),
+                    ..recent()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(!page.reset);
+            if page.rows.is_empty() {
+                break;
+            }
+            assert!(page.revision > after);
+            assert_eq!(page.rows[0].revision, page.revision);
+            for row in page.rows {
+                assert!(seen.insert(row.id));
+            }
+            after = page.revision;
+        }
+        assert_eq!(seen.len(), 257);
+    }
+
+    #[tokio::test]
+    async fn outbound_history_survives_batched_changes_and_reopening() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history");
+        let db = open(&path).await.unwrap();
+        let connections = Connections::default();
+        let now = chrono::Utc::now().timestamp_micros() - 600_000_000;
+        let outbound = |id: u32, state, at| {
+            let mut f = flow(id, Some(state));
+            f.original.source.set_port(51000 + id as u16);
+            f.original.destination = "203.0.113.5:443".parse().unwrap();
+            f.reply.source = f.original.destination;
+            f.reply.destination = f.original.source;
+            Event::Observed(f, "outbound", at)
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        for id in 1..=6 {
+            tx.try_send(outbound(id, 1, now)).unwrap();
+            tx.try_send(outbound(id, 3, now + 10_000)).unwrap();
+        }
+        // The last, partially filled batch must commit when the writer closes.
+        drop(tx);
+        connections.write_batches(&db, rx).await.unwrap();
+        let history = ReadNetworkConnections {
+            seconds: 3600,
+            status: "established".into(),
+            direction: "outbound".into(),
+            search: "203.0.113.5".into(),
+            include_history: true,
+            ..Default::default()
+        };
+        let head = query::read(&db, history.clone()).await.unwrap();
+        assert_eq!(head.rows.len(), 6);
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        for event in [
+            outbound(1, 3, now + 20_000),
+            outbound(1, 4, now + 30_000),
+            outbound(1, 7, now + 40_000),
+        ] {
+            tx.try_send(event).unwrap();
+        }
+        drop(tx);
+        connections.write_batches(&db, rx).await.unwrap();
+        db.close().await;
+        let db = open(&path).await.unwrap();
+        let mut query = history.clone();
+        query.after = Some(head.revision);
+        let delta = query::read(&db, query.clone()).await.unwrap();
+        assert!(delta.removed.is_empty());
+        assert_eq!(delta.rows.len(), 1);
+        let row = &delta.rows[0];
+        assert_eq!(row.status, "closed");
+        assert_eq!(row.outcome, "Established then closed");
+        assert_eq!(row.id, now);
+        assert_eq!(
+            row.history
+                .iter()
+                .map(|h| (h.status.as_str(), h.observed_millis))
+                .collect::<Vec<_>>(),
+            [
+                ("pending", now / 1000),
+                ("established", now / 1000 + 10),
+                ("closed", now / 1000 + 30)
+            ]
+        );
+        query.include_history = false;
+        let legacy = query::read(&db, query).await.unwrap();
+        assert_eq!(legacy.removed, [now]);
+        assert!(legacy.rows.is_empty());
+        assert_eq!(
+            query::read(&db, history.clone()).await.unwrap().rows.len(),
+            6
+        );
+        let mut by_port = history;
+        by_port.search = "51001".into();
+        let found = query::read(&db, by_port).await.unwrap();
+        assert_eq!(found.rows, delta.rows);
+        let connections = Connections {
+            pool: Some(db.clone()),
+            ..Default::default()
+        };
+        connections
+            .prune_to_limit(chrono::Utc::now().timestamp_micros(), 0)
+            .await
+            .unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM connection_observation")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
     }
 
     #[tokio::test]
