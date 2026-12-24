@@ -89,25 +89,6 @@ impl Connections {
     async fn prune_to_limit(&self, now: i64, limit: i64) -> Result<u64, sqlx::Error> {
         let Some(pool) = &self.pool else { return Ok(0) };
         let mut tx = pool.begin().await?;
-        let expired_events = sqlx::query(
-            "DELETE FROM connection_event WHERE revision IN (
-              SELECT revision FROM connection_event WHERE revision < ? ORDER BY revision LIMIT 1000
-            )",
-        )
-        .bind(now - RETENTION)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        let excess_events = sqlx::query(
-            "DELETE FROM connection_event WHERE revision IN (
-              SELECT revision FROM connection_event ORDER BY revision
-              LIMIT (SELECT min(1000,max(0,events-?)) FROM retention)
-            )",
-        )
-        .bind(limit)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
         let mut deleted = sqlx::query(
             "DELETE FROM connection WHERE revision IN
             (SELECT revision FROM connection WHERE revision < ? ORDER BY revision LIMIT 1000)",
@@ -127,7 +108,6 @@ impl Connections {
         .await?
         .rows_affected();
         tx.commit().await?;
-        deleted = deleted.max(expired_events + excess_events);
         if deleted > 0 {
             self.marker.fetch_add(1, Ordering::Relaxed);
         }
@@ -181,51 +161,33 @@ impl Connections {
         }
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(target_os = "linux")]
     async fn write_batches(
         &self,
         pool: &SqlitePool,
         mut rx: tokio::sync::mpsc::Receiver<history::Event>,
     ) -> Result<(), sqlx::Error> {
-        use tokio::time::{Duration, Instant, MissedTickBehavior, interval_at};
-
-        const BATCH_SIZE: usize = 256;
         let mut writer = history::Writer::new(self.history_start.clone());
         writer.revision = sqlx::query_scalar("SELECT coalesce(max(revision),0) FROM connection")
             .fetch_one(pool)
             .await?;
-        writer.event_revision =
-            sqlx::query_scalar("SELECT coalesce(max(revision),0) FROM connection_event")
-                .fetch_one(pool)
-                .await?;
-        let mut batch = Vec::with_capacity(BATCH_SIZE);
-        let second = Duration::from_secs(1);
-        let mut flush = interval_at(Instant::now() + second, second);
-        flush.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        loop {
-            let remaining = BATCH_SIZE - batch.len();
-            tokio::select! {
-                count = rx.recv_many(&mut batch, remaining) => {
-                    if count == 0 && batch.is_empty() {
-                        break;
-                    }
-                    if count > 0 && batch.len() < BATCH_SIZE {
-                        continue;
-                    }
-                }
-                _ = flush.tick() => {
-                    if batch.is_empty() {
-                        continue;
-                    }
-                }
+        let mut batch = Vec::with_capacity(256);
+        while let Some(first) = rx.recv().await {
+            batch.push(first);
+            if rx.len() < 255 {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
-            let previous = writer.revision.max(writer.event_revision);
+            while batch.len() < 256
+                && let Ok(event) = rx.try_recv()
+            {
+                batch.push(event);
+            }
+            let previous = writer.revision;
             writer.apply(pool, &batch).await?;
-            let latest = writer.revision.max(writer.event_revision);
-            if previous != latest {
-                self.marker.store(latest, Ordering::Relaxed);
+            if previous != writer.revision {
+                self.marker.store(writer.revision, Ordering::Relaxed);
             }
-            if batch.iter().any(|e| matches!(e, history::Event::End(_)))
+            if batch.iter().any(|e| matches!(e, history::Event::End))
                 && self.collection.load(Ordering::Relaxed) != ConnectionCollection::Active as i32
             {
                 self.set_collection(ConnectionCollection::Active);

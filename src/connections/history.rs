@@ -11,13 +11,12 @@ use std::{
 pub(super) enum Event {
     Begin,
     Observed(Flow, &'static str, i64),
-    End(i64),
+    End,
 }
 
 #[derive(Default)]
 pub(super) struct Writer {
     pub revision: i64,
-    pub event_revision: i64,
     missing: HashSet<i64>,
     history_start: Arc<AtomicI64>,
 }
@@ -112,55 +111,14 @@ impl Writer {
         let dst = tuple.destination;
         let state = flow.kernel_state();
         let expires = flow.timeout.map(|s| now + i64::from(s) * 1_000_000);
-        let (status, outcome) = match &prior {
-            Some(old) if matches!(old.status.as_str(), "failed" | "closed") => {
-                (old.status.as_str(), old.outcome.as_str())
-            }
-            Some(old) => {
-                let expired =
-                    old.expires.is_some_and(|t| now >= t) && flow.timeout.unwrap_or(0) == 0;
-                flow.classify(Some(&old.status), expired)
-            }
-            None => flow.classify(None, false),
-        };
-        let snat =
-            (flow.reply.destination != flow.original.source).then_some(flow.reply.destination);
-        let dnat = (flow.reply.source != flow.original.destination).then_some(flow.reply.source);
-        let lifecycle = match &prior {
-            Some(old) => Some(old.id),
-            None if !flow.destroy => Some(self.advance(now)),
-            None => None,
-        };
-        // Compare the last saved event for this kernel flow, including across
-        // batch boundaries. Skips never move the original receipt time.
-        let revision = now.max(self.event_revision + 1);
-        let inserted = sqlx::query("INSERT INTO connection_event
-            (revision,received,connection_id,source,source_port,destination,destination_port,
-             translated_source,translated_source_port,translated_destination,translated_destination_port,
-             direction,direction_unknown,protocol,status,kernel_state,outcome,flow)
-            SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18
-            WHERE NOT EXISTS (
-                SELECT 1 FROM connection_event
-                WHERE revision=(SELECT max(revision) FROM connection_event WHERE flow=?18)
-                  AND received > ?2-1000000 AND received <= ?2
-                  AND (connection_id IS ?3 OR ?3 IS NULL)
-                  AND source=?4 AND source_port=?5 AND destination=?6 AND destination_port=?7
-                  AND translated_source IS ?8 AND translated_source_port IS ?9
-                  AND translated_destination IS ?10 AND translated_destination_port IS ?11
-                  AND direction=?12 AND direction_unknown=?13 AND protocol=?14
-                  AND status=?15 AND kernel_state=?16 AND outcome=?17
-            )")
-            .bind(revision).bind(now).bind(lifecycle)
-            .bind(src.ip().to_string()).bind(src.port()).bind(dst.ip().to_string()).bind(dst.port())
-            .bind(snat.map(|v| v.ip().to_string())).bind(snat.map(|v| v.port()))
-            .bind(dnat.map(|v| v.ip().to_string())).bind(dnat.map(|v| v.port()))
-            .bind(direction).bind(unknown).bind(flow.protocol()).bind(status).bind(state).bind(outcome).bind(&key)
-            .execute(&mut *db).await?;
-        if inserted.rows_affected() > 0 {
-            self.event_revision = revision;
-        }
-        if let Some(old) = &prior {
+        if let Some(old) = prior {
             self.missing.remove(&old.id);
+            let expired = old.expires.is_some_and(|t| now >= t) && flow.timeout.unwrap_or(0) == 0;
+            let (status, outcome) = if matches!(old.status.as_str(), "failed" | "closed") {
+                (old.status.as_str(), old.outcome.as_str())
+            } else {
+                flow.classify(Some(&old.status), expired)
+            };
             let corrected =
                 old.direction != direction || old.direction_unknown.unwrap_or(false) != unknown;
             if old.kernel_state == state && old.status == status && !corrected {
@@ -195,6 +153,11 @@ impl Writer {
                 .bind(src.ip().to_string()).bind(src.port()).bind(dst.ip().to_string()).bind(dst.port())
                 .bind(old.id).execute(db).await?;
         } else if !flow.destroy {
+            let (status, outcome) = flow.classify(None, false);
+            let snat =
+                (flow.reply.destination != flow.original.source).then_some(flow.reply.destination);
+            let dnat =
+                (flow.reply.source != flow.original.destination).then_some(flow.reply.source);
             sqlx::query(
                 "INSERT INTO connection
                 (id,revision,flow,source,source_port,destination,destination_port,translated_source,
@@ -202,7 +165,7 @@ impl Writer {
                  direction,protocol,status,kernel_state,outcome,expires,direction_unknown,socket_key)
                 VALUES (?1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
             )
-            .bind(self.revision)
+            .bind(self.advance(now))
             .bind(key)
             .bind(src.ip().to_string())
             .bind(src.port())
@@ -245,7 +208,8 @@ impl Writer {
                         self.observe(&mut tx, flow, direction, *now).await?;
                     }
                 }
-                Event::End(now) => {
+                Event::End => {
+                    let now = chrono::Utc::now().timestamp_micros();
                     for (i, id) in std::mem::take(&mut self.missing).into_iter().enumerate() {
                         if i > 0 && i % 256 == 0 {
                             tx.commit().await?;
@@ -257,7 +221,7 @@ impl Writer {
                                 WHEN 'pending' THEN 'Inconclusive' ELSE outcome END,
                             status=CASE WHEN status IN ('pending','established') THEN 'closed' ELSE status END
                             WHERE id=? AND flow IS NOT NULL")
-                            .bind(self.advance(*now)).bind(id).execute(&mut *tx).await?;
+                            .bind(self.advance(now)).bind(id).execute(&mut *tx).await?;
                     }
                 }
             }
@@ -647,246 +611,13 @@ mod tests {
             "established"
         );
         writer
-            .apply(
-                &db,
-                &[
-                    Event::Begin,
-                    Event::End(chrono::Utc::now().timestamp_micros()),
-                ],
-            )
+            .apply(&db, &[Event::Begin, Event::End])
             .await
             .unwrap();
         assert_eq!(
             query::read(&db, recent()).await.unwrap().rows[0].status,
             "closed"
         );
-    }
-
-    #[tokio::test]
-    async fn writer_flushes_partial_batches_on_the_clock_and_full_batches_in_order() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = open(&dir.path().join("history")).await.unwrap();
-        let connections = Connections::default();
-        let (tx, rx) = tokio::sync::mpsc::channel(512);
-        let now = chrono::Utc::now().timestamp_micros();
-        let produce = async {
-            tx.send(event(1, 1, now)).await.unwrap();
-            // No second arrival or channel close should be necessary to commit.
-            tokio::time::timeout(std::time::Duration::from_secs(3), async {
-                while connections.revision() == 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .unwrap();
-            assert_eq!(query::read(&db, recent()).await.unwrap().rows.len(), 1);
-            for id in 2..=258 {
-                tx.send(event(id, 1, now)).await.unwrap();
-            }
-            drop(tx);
-        };
-        let (result, ()) = tokio::join!(connections.write_batches(&db, rx), produce);
-        result.unwrap();
-        let mut seen = HashSet::new();
-        let mut after = now;
-        loop {
-            let page = query::read(
-                &db,
-                ReadNetworkConnections {
-                    include_history: true,
-                    after: Some(after),
-                    ..recent()
-                },
-            )
-            .await
-            .unwrap();
-            assert!(!page.reset);
-            if page.rows.is_empty() {
-                break;
-            }
-            assert!(page.revision > after);
-            assert_eq!(page.rows[0].revision, page.revision);
-            for row in page.rows {
-                assert!(seen.insert(row.id));
-            }
-            after = page.revision;
-        }
-        assert_eq!(seen.len(), 257);
-    }
-
-    #[tokio::test]
-    async fn events_keep_first_receipt_and_status_changes_across_batches() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("events");
-        let db = open(&path).await.unwrap();
-        let now = chrono::Utc::now().timestamp_micros() - 2_000_000;
-        let write = |db: SqlitePool, batch: Vec<Event>| async move {
-            let (tx, rx) = tokio::sync::mpsc::channel(256);
-            for e in batch {
-                tx.try_send(e).unwrap();
-            }
-            drop(tx);
-            Connections::default().write_batches(&db, rx).await.unwrap();
-        };
-        write(db.clone(), vec![event(1, 1, now), event(1, 1, now + 50)]).await;
-        let events = ReadNetworkConnections {
-            connection_events: true,
-            include_history: true,
-            ..recent()
-        };
-        let initial = query::read(&db, events.clone()).await.unwrap();
-        assert_eq!(initial.rows.len(), 1);
-        assert_eq!(initial.rows[0].id, now);
-        db.close().await;
-        let db = open(&path).await.unwrap();
-        let mut other = flow(2, Some(1));
-        other.original.source.set_port(51515);
-        other.reply.destination = other.original.source;
-        write(
-            db.clone(),
-            vec![
-                event(1, 1, now + 999_999),
-                Event::Observed(other, "inbound", now + 999_999),
-                event(1, 1, now + 1_000_000),
-                event(1, 3, now + 1_000_000),
-                event(1, 4, now + 1_000_010),
-            ],
-        )
-        .await;
-        let delta = query::read(
-            &db,
-            ReadNetworkConnections {
-                after: Some(initial.revision),
-                ..events.clone()
-            },
-        )
-        .await
-        .unwrap();
-        assert!(!delta.reset && delta.removed.is_empty());
-        assert_eq!(
-            delta
-                .rows
-                .iter()
-                .map(|e| e.status.as_str())
-                .collect::<Vec<_>>(),
-            ["closed", "established", "pending", "pending"]
-        );
-        assert_eq!(delta.rows[3].source_port, 51515);
-        assert_eq!(delta.rows[2].id, now + 1_000_000);
-        assert_ne!(delta.rows[1].id, delta.rows[2].id);
-        let filtered = query::read(
-            &db,
-            ReadNetworkConnections {
-                status: "pending".into(),
-                search: "41567".into(),
-                ..events.clone()
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(filtered.rows.len(), 2);
-        assert_eq!(filtered.rows[1].id, now);
-        assert_eq!(filtered.rows[1].kernel_state, "SYN_SENT");
-        assert_eq!(filtered.rows[1].history.len(), 3);
-        assert_eq!(query::read(&db, recent()).await.unwrap().rows.len(), 2);
-        let connections = Connections {
-            pool: Some(db.clone()),
-            ..Default::default()
-        };
-        connections.prune_to_limit(now, 1).await.unwrap();
-        assert_eq!(query::read(&db, events).await.unwrap().rows.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn outbound_history_survives_batched_changes_and_reopening() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("history");
-        let db = open(&path).await.unwrap();
-        let connections = Connections::default();
-        let now = chrono::Utc::now().timestamp_micros() - 600_000_000;
-        let outbound = |id: u32, state, at| {
-            let mut f = flow(id, Some(state));
-            f.original.source.set_port(51000 + id as u16);
-            f.original.destination = "203.0.113.5:443".parse().unwrap();
-            f.reply.source = f.original.destination;
-            f.reply.destination = f.original.source;
-            Event::Observed(f, "outbound", at)
-        };
-        let (tx, rx) = tokio::sync::mpsc::channel(32);
-        for id in 1..=6 {
-            tx.try_send(outbound(id, 1, now)).unwrap();
-            tx.try_send(outbound(id, 3, now + 10_000)).unwrap();
-        }
-        // The last, partially filled batch must commit when the writer closes.
-        drop(tx);
-        connections.write_batches(&db, rx).await.unwrap();
-        let history = ReadNetworkConnections {
-            seconds: 3600,
-            status: "established".into(),
-            direction: "outbound".into(),
-            search: "203.0.113.5".into(),
-            include_history: true,
-            ..Default::default()
-        };
-        let head = query::read(&db, history.clone()).await.unwrap();
-        assert_eq!(head.rows.len(), 6);
-        let (tx, rx) = tokio::sync::mpsc::channel(8);
-        for event in [
-            outbound(1, 3, now + 20_000),
-            outbound(1, 4, now + 30_000),
-            outbound(1, 7, now + 40_000),
-        ] {
-            tx.try_send(event).unwrap();
-        }
-        drop(tx);
-        connections.write_batches(&db, rx).await.unwrap();
-        db.close().await;
-        let db = open(&path).await.unwrap();
-        let mut query = history.clone();
-        query.after = Some(head.revision);
-        let delta = query::read(&db, query.clone()).await.unwrap();
-        assert!(delta.removed.is_empty());
-        assert_eq!(delta.rows.len(), 1);
-        let row = &delta.rows[0];
-        assert_eq!(row.status, "closed");
-        assert_eq!(row.outcome, "Established then closed");
-        assert_eq!(row.id, now);
-        assert_eq!(
-            row.history
-                .iter()
-                .map(|h| (h.status.as_str(), h.observed_millis))
-                .collect::<Vec<_>>(),
-            [
-                ("pending", now / 1000),
-                ("established", now / 1000 + 10),
-                ("closed", now / 1000 + 30)
-            ]
-        );
-        query.include_history = false;
-        let legacy = query::read(&db, query).await.unwrap();
-        assert_eq!(legacy.removed, [now]);
-        assert!(legacy.rows.is_empty());
-        assert_eq!(
-            query::read(&db, history.clone()).await.unwrap().rows.len(),
-            6
-        );
-        let mut by_port = history;
-        by_port.search = "51001".into();
-        let found = query::read(&db, by_port).await.unwrap();
-        assert_eq!(found.rows, delta.rows);
-        let connections = Connections {
-            pool: Some(db.clone()),
-            ..Default::default()
-        };
-        connections
-            .prune_to_limit(chrono::Utc::now().timestamp_micros(), 0)
-            .await
-            .unwrap();
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM connection_observation")
-            .fetch_one(&db)
-            .await
-            .unwrap();
-        assert_eq!(count, 0);
     }
 
     #[tokio::test]
