@@ -57,6 +57,10 @@ impl Connections {
         }
     }
 
+    pub(crate) fn history_cleared(&self) {
+        self.marker.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn revision(&self) -> i64 {
         self.marker.load(Ordering::Relaxed)
     }
@@ -158,7 +162,7 @@ impl Connections {
 }
 
 #[cfg(any(target_os = "linux", test))]
-async fn open(
+pub(crate) async fn open(
     path: &std::path::Path,
 ) -> Result<SqlitePool, Box<dyn std::error::Error + Send + Sync>> {
     use sqlx::sqlite::{

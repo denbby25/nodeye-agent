@@ -297,20 +297,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use tokio::io::AsyncWriteExt;
 
-    async fn fixture(root: &std::path::Path) -> Result<Events, Error> {
-        Ok(Events {
-            db: super::super::open(&root.join("events.sqlite")).await?,
-            root: root.to_owned(),
-            zone: Tz::UTC,
-            days: 30,
-            collecting: Default::default(),
-            files: Default::default(),
-            revision: Default::default(),
-            ssh: Default::default(),
-            pending: tokio::sync::watch::channel(None).1,
-            ack: tokio::sync::mpsc::channel(1).0,
-        })
-    }
+    use super::super::fixture;
 
     #[test]
     fn host_time_and_authentication_evidence() {

@@ -228,8 +228,10 @@ async fn store_pages(
             page.merge(decode(existing)?);
         }
         sqlx::query(
-            "INSERT OR REPLACE INTO chart_statistics (series, width_ms, start_ms, last_ms, bucket)
-             VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO chart_statistics (series, width_ms, start_ms, last_ms, bucket)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(series, width_ms, start_ms) DO UPDATE
+             SET last_ms = excluded.last_ms, bucket = excluded.bucket",
         )
         .bind(series)
         .bind(width)

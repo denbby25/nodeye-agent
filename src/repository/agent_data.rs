@@ -7,23 +7,30 @@ use sqlx::{Connection, SqliteConnection, SqlitePool, sqlite::SqliteConnectOption
 
 use super::{MILLIS_PER_DAY, PROCESS_SAMPLE_INTERVAL_MILLIS, Repository, now_millis};
 
-const USED_BYTES: &str = "SELECT (page_count - freelist_count) * page_size
+const CLEAR_EVENTS: &str =
+    "DELETE FROM logs.event WHERE id IN (SELECT id FROM logs.event LIMIT 1000)";
+const STORAGE: &str = "SELECT (page_count - freelist_count) * page_size, page_count * page_size
     FROM pragma_page_count, pragma_freelist_count, pragma_page_size";
 
-async fn usage(db: &SqlitePool, count: &'static str) -> Result<DatabaseUsage, sqlx::Error> {
+async fn usage(
+    db: Option<&SqlitePool>,
+    count: &'static str,
+) -> Result<Option<DatabaseUsage>, sqlx::Error> {
+    let Some(db) = db else { return Ok(None) };
     let mut tx = db.begin().await?;
     let rows: i64 = sqlx::query_scalar(count).fetch_one(&mut *tx).await?;
-    let used: i64 = sqlx::query_scalar(USED_BYTES).fetch_one(&mut *tx).await?;
+    let (used, allocated): (i64, i64) = sqlx::query_as(STORAGE).fetch_one(&mut *tx).await?;
     tx.commit().await?;
-    Ok(DatabaseUsage {
+    Ok(Some(DatabaseUsage {
         rows: rows as u64,
+        allocated_bytes: allocated as u64,
         used_bytes: used as u64,
-    })
+    }))
 }
 
 impl Repository {
-    pub(super) async fn agent_data(&self) -> Result<AgentData, sqlx::Error> {
-        // Counts can span millions of readings. Keep the single writer available for sampling.
+    pub(crate) async fn agent_data(&self, include_age: bool) -> Result<AgentData, sqlx::Error> {
+        // Keep reads independent of the single writer during retention and pruning.
         let options = SqliteConnectOptions::new()
             .filename(self.pool.connect_options().get_filename())
             .read_only(true);
@@ -33,44 +40,38 @@ impl Repository {
             .await?
             .set_progress_handler(10_000, move || Instant::now() < deadline);
         let mut tx = db.begin().await?;
-        let used: i64 = sqlx::query_scalar(USED_BYTES).fetch_one(&mut *tx).await?;
+        let (used, allocated): (i64, i64) = sqlx::query_as(STORAGE).fetch_one(&mut *tx).await?;
         type Counts = (i64, i64, i64, i64, i64, Option<i64>);
         let (metrics, charts, samples, spans, docker_events, oldest): Counts =
-            sqlx::query_as("SELECT
-                (SELECT count(*) FROM metric_batches),
-                (SELECT count(*) FROM chart_statistics),
-                (SELECT count(*) FROM process_usage_snapshot),
-                (SELECT count(*) FROM process_usage_span),
-                (SELECT count(*) FROM docker_event),
-                (SELECT min(t) FROM (
+            sqlx::query_as("SELECT metrics, charts, samples, spans, docker_events,
+                CASE WHEN ? THEN (SELECT min(t) FROM (
                     SELECT min(observed_at_millis) t FROM metric_batches UNION ALL
                     SELECT min(observed_at_millis) FROM process_usage_snapshot UNION ALL
                     SELECT min(last_slot) * ? FROM process_usage_span UNION ALL
                     SELECT last_ms FROM (SELECT last_ms FROM chart_statistics ORDER BY start_ms LIMIT 1)
-                ))")
+                )) END
+                FROM agent_data_counts WHERE id = 1")
+            .bind(include_age)
             .bind(PROCESS_SAMPLE_INTERVAL_MILLIS)
             .fetch_one(&mut *tx).await?;
         tx.commit().await?;
-        let events = match &self.events {
-            Some(events) => Some(
-                usage(
-                    &events.db,
-                    "SELECT coalesce(sum(retained),0) FROM event_limit",
-                )
-                .await?,
+        let (events, connections) = tokio::try_join!(
+            usage(
+                self.events.as_ref().map(|events| &events.db),
+                "SELECT coalesce(sum(retained),0) FROM event_limit",
             ),
-            None => None,
-        };
-        let connections = match &self.connections.pool {
-            Some(pool) => Some(usage(pool, "SELECT retained FROM retention").await?),
-            None => None,
-        };
+            usage(
+                self.connections.pool.as_ref(),
+                "SELECT retained FROM retention"
+            ),
+        )?;
         let age = now_millis()
             .saturating_sub(oldest.unwrap_or(i64::MAX))
             .max(0);
         Ok(AgentData {
             metrics: Some(DatabaseUsage {
                 rows: metrics as u64,
+                allocated_bytes: allocated as u64,
                 used_bytes: used as u64,
             }),
             chart_rows: charts as u64,
@@ -94,9 +95,12 @@ impl Repository {
             rejection: "History pruning did not finish.".into(),
             ..Default::default()
         };
-        let days = request.history_keep_days.unwrap_or_default();
+        let valid_scope = match request.history_keep_days {
+            Some(days) => !request.clear_agent_data && HISTORY_KEEP_DAYS.contains(&days),
+            None => request.clear_agent_data,
+        };
         let guard = self.history_prune.try_lock();
-        if !HISTORY_KEEP_DAYS.contains(&days)
+        if !valid_scope
             || request.containers
             || request.images
             || request.all_unused_images
@@ -108,7 +112,20 @@ impl Repository {
         } else if guard.is_err() {
             result.rejection = "History pruning is already in progress.".into();
         } else {
-            self.remove_history(days, &mut result).await;
+            if let Err(error) = self
+                .remove_history(request.history_keep_days, &mut result)
+                .await
+            {
+                log::warn!("Agent history prune {} failed: {error}", result.request_id);
+            } else {
+                result.rejection.clear();
+            }
+            if request.clear_agent_data {
+                if let Some(events) = &self.events {
+                    events.history_cleared();
+                }
+                self.connections.history_cleared();
+            }
         }
         if let Err(error) = sqlx::query("UPDATE docker_prune SET result=? WHERE id=?")
             .bind(result.encode_to_vec())
@@ -130,87 +147,115 @@ impl Repository {
         result
     }
 
-    async fn remove_history(&self, days: u32, result: &mut DockerPruneResult) {
-        let cutoff = now_millis() - i64::from(days) * MILLIS_PER_DAY;
+    async fn remove_history(
+        &self,
+        days: Option<u32>,
+        result: &mut DockerPruneResult,
+    ) -> Result<(), sqlx::Error> {
         let deadline = Instant::now() + Duration::from_secs(80);
-        log::info!(
-            "Pruning agent history older than {days} days ({})",
-            result.request_id
-        );
-        let mut total = 0;
-        for (sql, before) in [
-            (
-                "DELETE FROM metric_batches WHERE id IN (
-                SELECT id FROM metric_batches WHERE observed_at_millis < ? LIMIT 1000)",
-                cutoff,
-            ),
-            (
-                "DELETE FROM chart_statistics WHERE (series,width_ms,start_ms) IN (
-                SELECT series,width_ms,start_ms FROM chart_statistics
-                WHERE start_ms < ?1 AND last_ms < ?1 LIMIT 1000)",
-                cutoff,
-            ),
-            (
-                "DELETE FROM process_usage_snapshot WHERE slot IN (
-                SELECT slot FROM process_usage_snapshot WHERE observed_at_millis < ? LIMIT 1000)",
-                cutoff,
-            ),
-            (
-                "DELETE FROM process_usage_span WHERE (last_slot,metric,boot_id,pid,started) IN (
-                SELECT last_slot,metric,boot_id,pid,started FROM process_usage_span
-                WHERE last_slot < ? LIMIT 5000)",
-                cutoff / PROCESS_SAMPLE_INTERVAL_MILLIS,
-            ),
-        ] {
-            loop {
-                if Instant::now() >= deadline {
-                    log::warn!(
-                        "Agent history prune {} reached its time limit",
-                        result.request_id
-                    );
-                    return;
-                }
-                match self.delete_history_batch(sql, before, total, result).await {
-                    Ok(0) => break,
-                    Ok(rows) => {
-                        total += rows;
-                        result.history_rows_removed = Some(total);
-                    }
-                    Err(error) => {
-                        log::warn!("Agent history prune {} failed: {error}", result.request_id);
-                        return;
-                    }
-                }
+        // A private connection keeps attached databases off the telemetry writer.
+        let options = SqliteConnectOptions::new()
+            .filename(self.pool.connect_options().get_filename())
+            .busy_timeout(Duration::from_secs(2));
+        let mut db = SqliteConnection::connect_with(&options).await?;
+        let mut batches = if let Some(days) = days {
+            // Existing mobile clients only request time-limited metric history.
+            let cutoff = now_millis() - i64::from(days) * MILLIS_PER_DAY;
+            vec![
+                ("DELETE FROM metric_batches WHERE id IN (
+                    SELECT id FROM metric_batches WHERE observed_at_millis < ? LIMIT 1000)",Some(cutoff)),
+                ("DELETE FROM chart_statistics WHERE (series,width_ms,start_ms) IN (
+                    SELECT series,width_ms,start_ms FROM chart_statistics
+                    WHERE start_ms < ?1 AND last_ms < ?1 LIMIT 1000)",Some(cutoff)),
+                ("DELETE FROM process_usage_snapshot WHERE slot IN (
+                    SELECT slot FROM process_usage_snapshot WHERE observed_at_millis < ? LIMIT 1000)",Some(cutoff)),
+                ("DELETE FROM process_usage_span WHERE (last_slot,metric,boot_id,pid,started) IN (
+                    SELECT last_slot,metric,boot_id,pid,started FROM process_usage_span
+                    WHERE last_slot < ? LIMIT 5000)",Some(cutoff / PROCESS_SAMPLE_INTERVAL_MILLIS)),
+            ]
+        } else {
+            vec![
+                ("DELETE FROM metric_batches WHERE id IN (SELECT id FROM metric_batches LIMIT 1000)",None),
+                ("DELETE FROM chart_statistics WHERE (series,width_ms,start_ms) IN (
+                    SELECT series,width_ms,start_ms FROM chart_statistics LIMIT 1000)",None),
+                ("DELETE FROM process_usage_snapshot WHERE slot IN (SELECT slot FROM process_usage_snapshot LIMIT 1000)",None),
+                ("DELETE FROM process_usage_span WHERE (last_slot,metric,boot_id,pid,started) IN (
+                    SELECT last_slot,metric,boot_id,pid,started FROM process_usage_span LIMIT 5000)",None),
+                ("DELETE FROM docker_event WHERE (observed_at_nanos,resource_type,action,resource_id) IN (
+                    SELECT observed_at_nanos,resource_type,action,resource_id FROM docker_event LIMIT 1000)",None),
+            ]
+        };
+        if days.is_none() {
+            if let Some(events) = &self.events {
+                sqlx::query("ATTACH DATABASE ? AS logs")
+                    .bind(
+                        events
+                            .db
+                            .connect_options()
+                            .get_filename()
+                            .to_string_lossy()
+                            .into_owned(),
+                    )
+                    .execute(&mut db)
+                    .await?;
+                batches.push((CLEAR_EVENTS, None));
+            }
+            if let Some(pool) = &self.connections.pool {
+                sqlx::query("ATTACH DATABASE ? AS network")
+                    .bind(
+                        pool.connect_options()
+                            .get_filename()
+                            .to_string_lossy()
+                            .into_owned(),
+                    )
+                    .execute(&mut db)
+                    .await?;
+                batches.push((
+                    "DELETE FROM network.connection WHERE id IN (
+                    SELECT id FROM network.connection LIMIT 1000)",
+                    None,
+                ));
             }
         }
-        result.rejection.clear();
-    }
-
-    async fn delete_history_batch(
-        &self,
-        sql: &'static str,
-        before: i64,
-        total: u64,
-        result: &DockerPruneResult,
-    ) -> Result<u64, sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
-        let rows = sqlx::query(sql)
-            .bind(before)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        if rows > 0 {
-            // Journal a partial result atomically with every batch, including on process exit.
-            let mut checkpoint = result.clone();
-            checkpoint.history_rows_removed = Some(total + rows);
-            sqlx::query("UPDATE docker_prune SET result=? WHERE id=? RETURNING id")
-                .bind(checkpoint.encode_to_vec())
-                .bind(&result.request_id)
-                .fetch_one(&mut *tx)
-                .await?;
+        for (sql, before) in batches {
+            loop {
+                if Instant::now() >= deadline {
+                    return Err(sqlx::Error::Io(std::io::ErrorKind::TimedOut.into()));
+                }
+                let mut tx = db.begin().await?;
+                let mut query = sqlx::query(sql);
+                if let Some(before) = before {
+                    query = query.bind(before);
+                }
+                let rows = query.execute(&mut *tx).await?.rows_affected();
+                if rows == 0 {
+                    if sql == CLEAR_EVENTS {
+                        // Keep collection cursors and retention settings. Their summaries
+                        // expire independently and may outlive the detailed events.
+                        sqlx::query("DELETE FROM logs.failed_login_minute")
+                            .execute(&mut *tx)
+                            .await?;
+                        sqlx::query("DELETE FROM logs.blocked_address")
+                            .execute(&mut *tx)
+                            .await?;
+                    }
+                    tx.commit().await?;
+                    break;
+                }
+                // Persist the partial result with each batch for interruption recovery.
+                let mut checkpoint = result.clone();
+                checkpoint.history_rows_removed =
+                    Some(result.history_rows_removed.unwrap_or_default() + rows);
+                sqlx::query("UPDATE docker_prune SET result=? WHERE id=? RETURNING id")
+                    .bind(checkpoint.encode_to_vec())
+                    .bind(&result.request_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+                *result = checkpoint;
+            }
         }
-        tx.commit().await?;
-        Ok(rows)
+        Ok(())
     }
 }
 
@@ -220,11 +265,66 @@ mod tests {
     use uuid::Uuid;
 
     #[tokio::test]
+    async fn counters_track_updates_duplicates_and_retention_without_recounting()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::repository::{ProcessReading, ProcessUsage};
+        use nodeye_agent::protocol::{DockerEvent, ProcessSort};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("agent.sqlite3");
+        let mut repo = Repository::open(&path, 30).await?;
+        let start = now_millis() / 360_000 * 360_000 - 2 * MILLIS_PER_DAY;
+        let usage = ProcessUsage {
+            cpu_available: true,
+            rows: vec![ProcessReading {
+                metric: ProcessSort::Cpu,
+                pid: 1,
+                started: 1,
+                name: "worker".into(),
+                value: 3.0,
+            }],
+            ..Default::default()
+        };
+        // The second sample extends the same span and updates both chart buckets.
+        for time in [start, start + 1000, start + 1000] {
+            repo.store_process_usage("boot", time, &usage).await?;
+            repo.store_docker_event(1, &DockerEvent::default()).await?;
+        }
+        let data = repo.agent_data(true).await?;
+        assert_eq!(data.process_samples, 2);
+        assert_eq!(data.process_spans, 1);
+        assert_eq!(data.chart_rows, 2);
+        assert_eq!(data.docker_events, 1);
+
+        let mut tx = repo.pool.begin().await?;
+        sqlx::query("DELETE FROM process_usage_span")
+            .execute(&mut *tx)
+            .await?;
+        tx.rollback().await?;
+        assert_eq!(repo.agent_data(true).await?.process_spans, 1);
+
+        // The first write after expiry removes the old samples and span.
+        repo.retention_millis = MILLIS_PER_DAY;
+        repo.store_process_usage("boot", now_millis(), &usage)
+            .await?;
+        let after = repo.agent_data(true).await?;
+        assert_eq!((after.process_samples, after.process_spans), (1, 1));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn history_prune_preserves_recent_and_operational_data()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("agent.sqlite3");
-        let repo = Repository::open(&path, 30).await?;
+        // Simulate an upgrade with data in every history table.
+        let old_db = SqlitePool::connect_with(
+            SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true),
+        )
+        .await?;
+        sqlx::migrate!().run_to(9, &old_db).await?;
         let recent = now_millis();
         let old = recent - 8 * MILLIS_PER_DAY;
         for time in [old, recent] {
@@ -232,29 +332,40 @@ mod tests {
                 "INSERT INTO metric_batches(observed_at_millis,batch) VALUES (?,zeroblob(8192))",
             )
             .bind(time)
-            .execute(&repo.pool)
+            .execute(&old_db)
             .await?;
             sqlx::query("INSERT INTO chart_statistics VALUES(1,30000,?,?,X'01')")
                 .bind(time)
                 .bind(time)
-                .execute(&repo.pool)
+                .execute(&old_db)
                 .await?;
             sqlx::query("INSERT INTO process_usage_snapshot(slot,observed_at_millis,cpu_available,memory_available) VALUES (?,?,1,1)")
                 .bind(time / 1000)
                 .bind(time)
-                .execute(&repo.pool)
+                .execute(&old_db)
                 .await?;
             sqlx::query("INSERT INTO process_usage_span VALUES(1,'boot',1,1,?,?,'proc',2)")
                 .bind(old / 1000)
                 .bind(time / 1000)
-                .execute(&repo.pool)
+                .execute(&old_db)
                 .await?;
         }
         sqlx::query("INSERT INTO docker_event VALUES(1,'container','start','id','app')")
-            .execute(&repo.pool)
+            .execute(&old_db)
             .await?;
-        let before = repo.agent_data().await?;
-        assert_eq!(before.metrics.unwrap().rows, 2);
+        old_db.close().await;
+        let repo = Repository::open(&path, 30).await?;
+        let before = repo.agent_data(true).await?;
+        assert_eq!(before.metrics.unwrap().rows, 0);
+        assert_eq!(
+            (
+                before.chart_rows,
+                before.process_samples,
+                before.process_spans,
+                before.docker_events
+            ),
+            (0, 0, 0, 0)
+        );
         assert_eq!(before.history_days, 8);
         assert!(before.events.is_none() && before.connections.is_none());
         let id = Uuid::new_v4().to_string();
@@ -271,8 +382,12 @@ mod tests {
         assert!(result.rejection.is_empty());
         assert_eq!(result.history_rows_removed, Some(4));
         assert!(!repo.claim_prune(&id).await?);
-        let after = repo.agent_data().await?;
-        assert_eq!(after.metrics.unwrap().rows, 1);
+        let after = repo.agent_data(true).await?;
+        assert_eq!(after.metrics.unwrap().rows, 0);
+        assert_eq!(
+            after.metrics.unwrap().allocated_bytes,
+            before.metrics.unwrap().allocated_bytes
+        );
         assert!(after.metrics.unwrap().used_bytes < before.metrics.unwrap().used_bytes);
         assert_eq!(
             (
@@ -281,12 +396,122 @@ mod tests {
                 after.process_spans,
                 after.docker_events
             ),
-            (1, 1, 1, 1)
+            (0, 0, 0, 0)
         );
         assert_eq!(after.history_days, 0);
         repo.pool.close().await;
         let reopened = Repository::open(&path, 30).await?;
         assert_eq!(reopened.prune_result(&id).await?, Some(result));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn clear_all_resets_each_database_and_preserves_operational_state()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use nodeye_agent::protocol::agent_frame::Payload;
+        let dir = tempfile::tempdir()?;
+        let mut repo = Repository::open(&dir.path().join("agent.sqlite"), 30).await?;
+        repo.events = Some(crate::events::fixture(dir.path()).await.unwrap());
+        repo.connections.pool = Some(
+            crate::connections::open(&dir.path().join("connections.sqlite"))
+                .await
+                .unwrap(),
+        );
+        let logs = &repo.events.as_ref().unwrap().db;
+        let network = repo.connections.pool.as_ref().unwrap();
+
+        assert!(repo.claim_operation("pending", b"request").await?);
+        sqlx::raw_sql("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1001)
+            INSERT INTO metric_batches SELECT i,i,zeroblob(4096) FROM n;
+            INSERT INTO chart_statistics VALUES(1,30000,1,1,X'01');
+            INSERT INTO process_usage_snapshot(slot,observed_at_millis,cpu_available,memory_available) VALUES (1,1,1,1);
+            INSERT INTO process_usage_span VALUES(1,'boot',1,1,1,1,'proc',2);
+            INSERT INTO docker_event VALUES(1,'container','start','id','app');").execute(&repo.pool).await?;
+        sqlx::raw_sql(
+            "INSERT INTO position VALUES('journal','cursor');
+            INSERT INTO event(observed,category,level,service,message,ip,fingerprint,source)
+                VALUES(1,'failed_login','warn','ssh','failure','test','key','journal');
+            INSERT INTO failed_login_minute VALUES(1,1,5);
+            INSERT INTO blocked_address VALUES('test',1);",
+        )
+        .execute(logs)
+        .await?;
+        sqlx::query("INSERT INTO connection(id,revision,flow,source,source_port,destination,destination_port,
+            direction,protocol,status,kernel_state,outcome) VALUES(1,1,'live','src',10,'dest',80,'in','tcp','active','','')")
+            .execute(network).await?;
+        let before = repo.agent_data(false).await?;
+        assert_eq!(before.metrics.unwrap().rows, 1001);
+        assert_eq!(before.events.unwrap().rows, 1);
+        assert_eq!(before.connections.unwrap().rows, 1);
+        for usage in [before.metrics, before.events, before.connections]
+            .into_iter()
+            .flatten()
+        {
+            assert!(usage.allocated_bytes >= usage.used_bytes && usage.used_bytes > 0);
+        }
+        let id = Uuid::new_v4().to_string();
+        let service = std::sync::Arc::new(crate::remote_docker::RemoteDocker::new(
+            &crate::config::Config::default(),
+            repo.clone(),
+            Default::default(),
+        ));
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
+        service
+            .prune(
+                DockerPrune {
+                    request_id: id.clone(),
+                    clear_agent_data: true,
+                    ..Default::default()
+                },
+                &sender,
+            )
+            .await;
+        drop(sender);
+        // The server must receive fresh totals before it acknowledges the pruning request.
+        let Some(Payload::Heartbeat(heartbeat)) = receiver.recv().await.unwrap().payload else {
+            panic!("missing post-prune snapshot")
+        };
+        let Some(Payload::DockerPruneResult(result)) = receiver.recv().await.unwrap().payload
+        else {
+            panic!("missing prune response")
+        };
+        assert!(result.rejection.is_empty(), "{result:?}");
+        assert_eq!(result.history_rows_removed, Some(1007));
+        assert_eq!(repo.prune_result(&id).await?, Some(result));
+        assert_eq!(
+            repo.operation("pending").await?,
+            Some((b"request".to_vec(), None))
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT cursor FROM position")
+                .fetch_one(logs)
+                .await?,
+            "cursor"
+        );
+        assert_eq!(
+            sqlx::query_as::<_, (i64, i64)>(
+                "SELECT failed_logins,blocked_ips FROM security_totals"
+            )
+            .fetch_one(logs)
+            .await?,
+            (0, 0)
+        );
+        let after = heartbeat.agent_data.unwrap();
+        assert_eq!(
+            after.metrics.unwrap().rows
+                + after.chart_rows
+                + after.process_samples
+                + after.process_spans
+                + after.docker_events,
+            0
+        );
+        assert_eq!(after.events.unwrap().rows, 0);
+        assert_eq!(after.connections.unwrap().rows, 0);
+        assert!(after.metrics.unwrap().used_bytes < before.metrics.unwrap().used_bytes);
+        sqlx::query("INSERT INTO metric_batches(observed_at_millis,batch) VALUES (1,X'01')")
+            .execute(&repo.pool)
+            .await?;
+        assert_eq!(repo.agent_data(false).await?.metrics.unwrap().rows, 1);
         Ok(())
     }
 
@@ -298,7 +523,12 @@ mod tests {
         sqlx::query("INSERT INTO metric_batches(observed_at_millis,batch) VALUES (0,X'01')")
             .execute(&repo.pool)
             .await?;
-        for (days, images) in [(0, false), (7, true), (1, false)] {
+        for (days, images, clear_agent_data) in [
+            (0, false, false),
+            (7, true, false),
+            (7, false, true),
+            (1, false, false),
+        ] {
             let id = Uuid::new_v4().to_string();
             if days != 1 {
                 repo.claim_prune(&id).await?;
@@ -308,6 +538,7 @@ mod tests {
                     DockerPrune {
                         history_keep_days: Some(days),
                         images,
+                        clear_agent_data,
                         ..Default::default()
                     },
                     id,
@@ -316,7 +547,7 @@ mod tests {
             assert!(!result.rejection.is_empty());
             assert_eq!(result.history_rows_removed, Some(0));
         }
-        assert_eq!(repo.agent_data().await?.metrics.unwrap().rows, 1);
+        assert_eq!(repo.agent_data(true).await?.metrics.unwrap().rows, 1);
         Ok(())
     }
 }

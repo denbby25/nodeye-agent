@@ -266,7 +266,8 @@ impl RemoteDocker {
             request_id: std::mem::take(&mut request.request_id),
             ..Default::default()
         };
-        if request.history_keep_days.is_some() {
+        let history = request.history_keep_days.is_some() || request.clear_agent_data;
+        if history {
             result.history_rows_removed = Some(0);
         }
         match self.repository.claim_prune(&result.request_id).await {
@@ -286,7 +287,7 @@ impl RemoteDocker {
                 return;
             }
         }
-        if request.history_keep_days.is_some() {
+        if history {
             let sender = sender.clone();
             let service = self.clone();
             tokio::spawn(async move {
@@ -294,6 +295,7 @@ impl RemoteDocker {
                     .repository
                     .prune_history(request, result.request_id)
                     .await;
+                crate::session::report_agent_data(&service.repository, &sender).await;
                 let _ =
                     time::timeout(Duration::from_secs(2), sender.send(prune_frame(result))).await;
             });

@@ -48,6 +48,8 @@ impl ImageReferences {
                 .collect(),
             tags: containers
                 .iter()
+                // A tag can move while the container keeps using its original image.
+                .filter(|item| item.image_id.is_empty())
                 .filter_map(|item| canonical_tag(&item.image_reference))
                 .collect(),
             has_unknown_id: containers.iter().any(|item| item.image_id.is_empty()),
@@ -55,8 +57,6 @@ impl ImageReferences {
     }
 
     fn protects(&self, id: &str, tags: &[String]) -> bool {
-        // Containerd protects both the running image ID and the configured tag, which can
-        // resolve to a different image after a pull or retag.
         self.ids.contains(id)
             || tags
                 .iter()
@@ -700,7 +700,7 @@ mod tests {
     }
 
     #[test]
-    fn excludes_protected_images_and_counts_each_image_once() {
+    fn counts_a_moved_tag_as_unused_when_only_the_original_image_is_in_use() {
         let references = ImageReferences::from_containers(&[ContainerRecord {
             image_id: "old".into(),
             image_reference: "postgres:17-alpine".into(),
@@ -718,7 +718,16 @@ mod tests {
         .unwrap();
 
         let usage = image_usage(&images, None, &references);
-        assert_eq!(usage.unused, 2);
-        assert_eq!(usage.reclaimable_bytes, Some(45));
+        assert_eq!(usage.unused, 3);
+        assert_eq!(usage.reclaimable_bytes, Some(425));
+    }
+
+    #[test]
+    fn protects_configured_tags_when_docker_omits_the_image_id() {
+        let references = ImageReferences::from_containers(&[ContainerRecord {
+            image_reference: "postgres:17-alpine".into(),
+            ..Default::default()
+        }]);
+        assert!(references.protects("unknown", &["docker.io/library/postgres:17-alpine".into()]));
     }
 }

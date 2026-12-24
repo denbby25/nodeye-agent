@@ -348,15 +348,15 @@ pub(crate) async fn replace<F: Future<Output = ()>>(
     let cleanup_message = if !matches!(cleanup, Ok(Ok(()))) {
         outcome.error =
             failed("Docker did not confirm removal of the stopped original container.").error;
-        "Image cleanup skipped because Docker did not confirm removal of the original container."
+        "Cleanup skipped. Original container removal unconfirmed."
     } else {
         match plan.original_image.as_deref() {
             Some(image) if image != plan.pulled_image => {
-                step(OperationPhase::Removing, "Cleaning up the superseded image").await;
+                step(OperationPhase::Removing, "Cleaning up the old image").await;
                 cleanup_image(client, image, expires).await
             }
-            Some(_) => "Image cleanup skipped because the replacement uses the same image.",
-            None => "Image cleanup skipped because the original image ID is unavailable.",
+            Some(_) => "Same image reused.",
+            None => "Cleanup skipped. Missing image ID.",
         }
     };
     step(OperationPhase::Removing, cleanup_message).await;
@@ -376,7 +376,7 @@ async fn cleanup_image(client: &Docker, image: &str, expires: Instant) -> &'stat
             .flatten()
             .any(|tag| !tag.is_empty() && tag != "<none>:<none>")
         {
-            return Ok("Kept the superseded image because it still has a tag.");
+            return Ok("Kept the tagged image.");
         }
         // Let Docker check for container references at deletion time. Restrict
         // cleanup to this image ID and leave its untagged parents alone.
@@ -386,9 +386,9 @@ async fn cleanup_image(client: &Docker, image: &str, expires: Instant) -> &'stat
             .build();
         let removed = client.remove_image(image, Some(options), None).await?;
         Ok(if removed.iter().any(|item| item.deleted.is_some()) {
-            "Removed the superseded image."
+            "Removed the old image."
         } else {
-            "Docker did not confirm removal of the superseded image."
+            "Image removal unconfirmed."
         })
     })
     .await;
@@ -396,12 +396,12 @@ async fn cleanup_image(client: &Docker, image: &str, expires: Instant) -> &'stat
         Ok(Ok(message)) => message,
         Ok(Err(Error::DockerResponseServerError {
             status_code: 404, ..
-        })) => "The superseded image was already gone.",
+        })) => "Old image already removed.",
         Ok(Err(Error::DockerResponseServerError {
             status_code: 409, ..
-        })) => "Kept the superseded image because Docker reports it is still in use or referenced.",
-        Ok(Err(_)) => "Docker could not confirm removal of the superseded image.",
-        Err(_) => "Image cleanup timed out before Docker confirmed removal.",
+        })) => "Kept the old image due to a Docker conflict.",
+        Ok(Err(_)) => "Image removal unconfirmed.",
+        Err(_) => "Image cleanup timed out.",
     }
 }
 
@@ -915,19 +915,19 @@ mod tests {
                 vec![],
                 StatusCode::CONFLICT,
                 true,
-                "Kept the superseded image because Docker reports it is still in use or referenced.",
+                "Kept the old image due to a Docker conflict.",
             ),
             (
                 vec!["example:previous"],
                 StatusCode::OK,
                 false,
-                "Kept the superseded image because it still has a tag.",
+                "Kept the tagged image.",
             ),
             (
                 vec![],
                 StatusCode::INTERNAL_SERVER_ERROR,
                 true,
-                "Docker could not confirm removal of the superseded image.",
+                "Image removal unconfirmed.",
             ),
         ] {
             let directory = tempfile::tempdir_in("/tmp").unwrap();
@@ -971,7 +971,7 @@ mod tests {
             .await;
             assert_eq!(outcome.outcome(), OperationOutcome::Succeeded);
             assert!(outcome.error.is_none());
-            assert!(messages.ends_with(&["Cleaning up the superseded image", message]));
+            assert!(messages.ends_with(&["Cleaning up the old image", message]));
             assert_eq!(
                 fixture.lock().await.image_removal_requested,
                 deletion_attempted
@@ -1080,8 +1080,8 @@ mod tests {
                 (5, "Creating the replacement container".into()),
                 (6, "Starting the replacement container".into()),
                 (7, "Checking the replacement container state".into()),
-                (8, "Cleaning up the superseded image".into()),
-                (9, "Removed the superseded image.".into()),
+                (8, "Cleaning up the old image".into()),
+                (9, "Removed the old image.".into()),
             ]
         );
         assert_eq!(result.outcome(), OperationOutcome::Succeeded);

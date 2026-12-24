@@ -22,6 +22,7 @@ pub(crate) struct Repository {
     pub connections: crate::connections::Connections,
     pub events: Option<crate::events::Events>,
     pool: SqlitePool,
+    pub(crate) reporting: std::sync::Arc<tokio::sync::Mutex<()>>,
     history_prune: std::sync::Arc<tokio::sync::Mutex<()>>,
     retention_millis: i64,
 }
@@ -58,6 +59,7 @@ impl Repository {
             connections: Default::default(),
             events: None,
             pool,
+            reporting: Default::default(),
             history_prune: Default::default(),
             retention_millis,
         })

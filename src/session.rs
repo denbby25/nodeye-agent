@@ -105,6 +105,7 @@ pub async fn run(
         Capability::HostProcesses,
         Capability::ActivityHistory,
         Capability::AgentData,
+        Capability::AgentDataSnapshot,
         Capability::NetworkConnections,
         Capability::StorageDirectory,
         Capability::ProgressiveStorage,
@@ -359,6 +360,16 @@ async fn drive(
     let mut latest = telemetry.updated.subscribe();
     let mut heartbeat = time::interval(Duration::from_secs(1));
     heartbeat.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut report_usage = false;
+    let reports = async {
+        let mut interval = time::interval(Duration::from_secs(60));
+        interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            report_agent_data(repository, sender).await;
+        }
+    };
+    tokio::pin!(reports);
     let mut requested = false;
     let mut cursor_received = false;
     let mut sent = 0;
@@ -379,6 +390,7 @@ async fn drive(
                 // Protobuf decodes an unknown oneof variant as an absent payload.
                 match frame.payload {
                     Some(server_frame::Payload::WatchTelemetry(watch)) if watch.interval_ms == 1_000 => {
+                        report_usage = watch.report_agent_data;
                         if let Some(zone) = &telemetry.log_zone
                             && !watch.time_zone.is_empty()
                         {
@@ -580,8 +592,10 @@ async fn drive(
                 active_scan = None;
             },
             _ = image_checks.join_next(), if !image_checks.is_empty() => {},
+            _ = &mut reports, if report_usage => unreachable!(),
             _ = heartbeat.tick() => {
                 queue(sender, Payload::Heartbeat(Heartbeat {
+                    agent_data: None,
                     login: repository.events.as_ref().and_then(|events| events.pending()),
                     connections_revision: Some(repository.connections.revision()),
                     server_events_revision: repository.events.as_ref().map(crate::events::Events::revision),
@@ -596,6 +610,35 @@ async fn drive(
             }
         }
     }
+}
+
+pub(crate) async fn report_agent_data(repository: &Repository, sender: &mpsc::Sender<AgentFrame>) {
+    // Keep the post-prune report ordered after any periodic read already in flight.
+    let _guard = repository.reporting.lock().await;
+    let data = match time::timeout(Duration::from_secs(3), repository.agent_data(false)).await {
+        Ok(Ok(data)) => data,
+        Ok(Err(error)) => {
+            log::warn!("Could not read agent data: {error}");
+            return;
+        }
+        Err(_) => {
+            log::warn!("Agent data report timed out");
+            return;
+        }
+    };
+    let frame = AgentFrame {
+        payload: Some(Payload::Heartbeat(Heartbeat {
+            agent_data: Some(data),
+            login: None,
+            connections_revision: Some(repository.connections.revision()),
+            server_events_revision: repository
+                .events
+                .as_ref()
+                .map(crate::events::Events::revision),
+            sent_at: Some(Timestamp::from(SystemTime::now())),
+        })),
+    };
+    let _ = time::timeout(Duration::from_secs(2), sender.send(frame)).await;
 }
 
 async fn send_history(

@@ -63,6 +63,22 @@ async fn open(path: &Path) -> Result<SqlitePool, Error> {
     Ok(db)
 }
 
+#[cfg(test)]
+pub(crate) async fn fixture(root: &std::path::Path) -> Result<Events, Error> {
+    Ok(Events {
+        db: open(&root.join("events.sqlite")).await?,
+        root: root.to_owned(),
+        zone: chrono_tz::Tz::UTC,
+        days: 30,
+        collecting: Default::default(),
+        files: Default::default(),
+        revision: Default::default(),
+        ssh: Default::default(),
+        pending: tokio::sync::watch::channel(None).1,
+        ack: tokio::sync::mpsc::channel(1).0,
+    })
+}
+
 impl Events {
     pub async fn start(config: &Config, enrollment: &str) -> Result<Self, Error> {
         let mut path = config.database_path.as_os_str().to_owned();
@@ -96,6 +112,10 @@ impl Events {
     }
 
     // Include source availability so restarting a quiet log source refreshes the page.
+    pub(crate) fn history_cleared(&self) {
+        self.revision.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn revision(&self) -> i64 {
         (self.revision.load(Ordering::Relaxed) << 1) | i64::from(self.collecting())
     }
