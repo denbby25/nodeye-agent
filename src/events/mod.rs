@@ -3,7 +3,7 @@ mod parse;
 mod retention;
 mod review;
 
-use crate::config::Config;
+use crate::{config::Config, repository::history_files};
 use nodeye_agent::protocol::{LoginNotice, ReadServerEvents, ServerEvent, ServerEvents};
 use nodeye_monitoring::activity::SERVER_EVENT_LIMIT;
 use sqlx::{
@@ -28,6 +28,7 @@ fn now() -> i64 {
 #[derive(Clone)]
 pub(crate) struct Events {
     pub(crate) db: SqlitePool,
+    pub(crate) history_path: PathBuf,
     root: PathBuf,
     zone: chrono_tz::Tz,
     days: u32,
@@ -40,7 +41,11 @@ pub(crate) struct Events {
     ack: mpsc::Sender<String>,
 }
 
-async fn open(path: &Path) -> Result<SqlitePool, Error> {
+async fn open(path: &Path, base: &Path) -> Result<SqlitePool, Error> {
+    let cursor_path = history_files::sibling(base, ".cursors.sqlite3");
+    let cursors =
+        history_files::open_state(&cursor_path, sqlx::migrate!("./cursor-migrations")).await?;
+    cursors.close().await;
     // Logs can include account names and addresses. SQLite inherits the
     // permissions of this file for its WAL and shared memory files.
     tokio::fs::OpenOptions::new()
@@ -57,17 +62,27 @@ async fn open(path: &Path) -> Result<SqlitePool, Error> {
         .busy_timeout(Duration::from_secs(2));
     let db = SqlitePoolOptions::new()
         .max_connections(3)
+        .after_connect(move |db, _| {
+            let path = cursor_path.clone();
+            Box::pin(async move {
+                sqlx::query("ATTACH DATABASE ? AS cursors")
+                    .bind(path.to_string_lossy().into_owned())
+                    .execute(db)
+                    .await?;
+                Ok(())
+            })
+        })
         .connect_with(options)
         .await?;
     sqlx::migrate!("./event-migrations").run(&db).await?;
-    retention::trim(&mut *db.acquire().await?).await?;
     Ok(db)
 }
 
 #[cfg(test)]
 pub(crate) async fn fixture(root: &std::path::Path) -> Result<Events, Error> {
     Ok(Events {
-        db: open(&root.join("events.sqlite")).await?,
+        history_path: root.join("events.sqlite"),
+        db: open(&root.join("events.sqlite"), &root.join("events.sqlite")).await?,
         root: root.to_owned(),
         zone: chrono_tz::Tz::UTC,
         days: 30,
@@ -82,15 +97,22 @@ pub(crate) async fn fixture(root: &std::path::Path) -> Result<Events, Error> {
 }
 
 impl Events {
-    pub async fn start(config: &Config, enrollment: &str) -> Result<Self, Error> {
+    pub async fn start(
+        config: &Config,
+        enrollment: &str,
+        journal: &SqlitePool,
+    ) -> Result<Self, Error> {
         let mut path = config.database_path.as_os_str().to_owned();
         path.push(format!(".{enrollment}.events.sqlite3"));
-        let db = open(Path::new(&path)).await?;
+        let history_path = PathBuf::from(path);
+        let current = history_files::current_path(journal, &history_path).await?;
+        let db = open(&current, &history_path).await?;
         let (sender, pending) = watch::channel(None);
         let (ack, receiver) = mpsc::channel(4);
         let root = config.host_root.clone().unwrap_or_else(|| "/".into());
         let events = Self {
             db,
+            history_path,
             zone: collect::host_zone(&root).await,
             root,
             days: config.event_retention_days,
@@ -145,15 +167,9 @@ impl Events {
         sender: watch::Sender<Option<LoginNotice>>,
         mut receiver: mpsc::Receiver<String>,
     ) {
-        let mut cleanup = tokio::time::interval(Duration::from_secs(3600));
         let mut notices = tokio::time::interval(Duration::from_secs(2));
         loop {
             tokio::select! {
-                _ = cleanup.tick() => {
-                    if let Err(error) = self.prune().await {
-                        log::warn!("Cannot expire server events: {error}");
-                    }
-                }
                 ack = receiver.recv() => {
                     let Some(id) = ack else { break };
                     let result = sqlx::query("UPDATE event SET pending=NULL WHERE pending=?")
@@ -191,7 +207,7 @@ impl Events {
     }
 
     async fn position(&self, source: &str) -> Result<Option<String>, sqlx::Error> {
-        sqlx::query_scalar("SELECT cursor FROM position WHERE source=?")
+        sqlx::query_scalar("SELECT cursor FROM cursors.position WHERE source=?")
             .bind(source)
             .fetch_optional(&self.db)
             .await
@@ -247,10 +263,7 @@ impl Events {
                 changed = true;
             }
         }
-        if changed {
-            retention::trim(&mut tx).await?;
-        }
-        sqlx::query("INSERT OR REPLACE INTO position VALUES(?,?)")
+        sqlx::query("INSERT OR REPLACE INTO cursors.position VALUES(?,?)")
             .bind(source)
             .bind(cursor)
             .execute(&mut *tx)

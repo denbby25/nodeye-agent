@@ -16,16 +16,20 @@ use std::sync::{
     atomic::{AtomicI32, AtomicI64, Ordering},
 };
 
+const MAX_ROWS: i64 = 500_000;
+const RETENTION: i64 = 30 * 86_400_000_000;
+
 #[derive(Default, Clone)]
 pub(crate) struct Connections {
     pub(crate) pool: Option<SqlitePool>,
+    pub(crate) history_path: std::path::PathBuf,
     collection: Arc<AtomicI32>,
     marker: Arc<AtomicI64>,
     history_start: Arc<AtomicI64>,
 }
 
 impl Connections {
-    pub async fn start(config: &Config, enrollment: &str) -> Self {
+    pub async fn start(config: &Config, enrollment: &str, journal: &SqlitePool) -> Self {
         let monitor = Self::default();
         if !config.monitor_host_network {
             monitor.set_collection(ConnectionCollection::Disabled);
@@ -35,10 +39,18 @@ impl Connections {
         {
             let mut path = config.database_path.as_os_str().to_owned();
             path.push(format!(".{enrollment}.connections.sqlite3"));
-            match open(std::path::Path::new(&path)).await {
+            let history_path = std::path::PathBuf::from(path);
+            let db = async {
+                let current =
+                    crate::repository::history_files::current_path(journal, &history_path).await?;
+                open(&current).await
+            }
+            .await;
+            match db {
                 Ok(pool) => {
                     let active = Self {
                         pool: Some(pool.clone()),
+                        history_path,
                         ..monitor
                     };
                     tokio::spawn(active.clone().run(pool));
@@ -48,7 +60,7 @@ impl Connections {
             }
         }
         #[cfg(not(target_os = "linux"))]
-        let _ = enrollment;
+        let _ = (enrollment, journal);
         monitor
     }
 
@@ -70,6 +82,38 @@ impl Connections {
         self.marker.load(Ordering::Relaxed)
     }
 
+    pub(crate) async fn prune_batch(&self, now: i64) -> Result<u64, sqlx::Error> {
+        self.prune_to_limit(now, MAX_ROWS).await
+    }
+
+    async fn prune_to_limit(&self, now: i64, limit: i64) -> Result<u64, sqlx::Error> {
+        let Some(pool) = &self.pool else { return Ok(0) };
+        let mut tx = pool.begin().await?;
+        let mut deleted = sqlx::query(
+            "DELETE FROM connection WHERE revision IN
+            (SELECT revision FROM connection WHERE revision < ? ORDER BY revision LIMIT 1000)",
+        )
+        .bind(now - RETENTION)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        deleted += sqlx::query(
+            "DELETE FROM connection WHERE revision IN (
+                SELECT revision FROM connection ORDER BY revision
+                LIMIT (SELECT min(1000,max(0,retained-?)) FROM retention)
+            )",
+        )
+        .bind(limit)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        if deleted > 0 {
+            self.marker.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(deleted)
+    }
+
     pub async fn read(
         &self,
         request: ReadNetworkConnections,
@@ -86,13 +130,11 @@ impl Connections {
     async fn run(self, db: SqlitePool) {
         use std::time::Duration;
         use tokio::{sync::mpsc, time};
-        let mut cleanup = time::interval(Duration::from_secs(300));
-        cleanup.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         let mut logged = false;
         loop {
             let (tx, rx) = mpsc::channel(4096);
             let listener = tokio::task::spawn_blocking(move || netlink::listen(&tx));
-            let error = match self.write_batches(&db, rx, &mut cleanup).await {
+            let error = match self.write_batches(&db, rx).await {
                 Ok(()) => listener
                     .await
                     .map_err(std::io::Error::other)
@@ -124,24 +166,14 @@ impl Connections {
         &self,
         pool: &SqlitePool,
         mut rx: tokio::sync::mpsc::Receiver<history::Event>,
-        cleanup: &mut tokio::time::Interval,
     ) -> Result<(), sqlx::Error> {
         let mut writer = history::Writer::new(self.history_start.clone());
         writer.revision = sqlx::query_scalar("SELECT coalesce(max(revision),0) FROM connection")
             .fetch_one(pool)
             .await?;
         let mut batch = Vec::with_capacity(256);
-        loop {
-            tokio::select! {
-                first = rx.recv() => match first {
-                    None => return Ok(()),
-                    Some(event) => batch.push(event),
-                },
-                _ = cleanup.tick() => {
-                    history::prune(pool, chrono::Utc::now().timestamp_micros()).await?;
-                    continue;
-                }
-            }
+        while let Some(first) = rx.recv().await {
+            batch.push(first);
             if rx.len() < 255 {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
@@ -163,6 +195,7 @@ impl Connections {
             }
             batch.clear();
         }
+        Ok(())
     }
 }
 

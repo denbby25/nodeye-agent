@@ -398,7 +398,7 @@ async fn drive(
                             match watch.time_zone.parse() {
                                 Ok(value) if current != value => {
                                     zone.send_replace(value);
-                                    log::debug!("Applied server log time zone {value}");
+                                    log::info!("Applied server log time zone {value}");
                                 }
                                 Ok(_) => {}
                                 Err(_) => log::warn!("Server sent an invalid log time zone"),
@@ -463,7 +463,7 @@ async fn drive(
                                 scans.shutdown().await;
                                 active_scan = None;
                             } else {
-                                log::debug!("Ignoring cancellation for inactive vulnerability scan {id}");
+                                log::info!("Ignoring cancellation for inactive vulnerability scan {id}");
                             }
                         } else {
                             log::warn!("Ignored vulnerability scan cancellation with an invalid ID");
@@ -571,7 +571,7 @@ async fn drive(
                             let tail = telemetry.history_tail(&request, repository.history_start());
                             history.spawn(send_history(repository.clone(), history_sender.clone(), request, tail));
                         } else {
-                            log::debug!("Rejected metric history request because its concurrency limit was reached");
+                            log::warn!("Rejected metric history request because its concurrency limit was reached");
                             queue(sender, Payload::MetricHistory(wire::MetricHistoryChunk {
                                 request_id: request.request_id, failed: true, done: true, ..Default::default()
                             }))?;
@@ -757,9 +757,9 @@ async fn send_history(
         .flatten()
         .is_some();
     if !valid {
-        log::debug!("Rejected invalid metric history request");
+        log::warn!("Rejected invalid metric history request");
     } else if complete {
-        log::debug!("Metric history request {id} completed");
+        log::info!("Metric history request {id} completed");
     } else {
         log::warn!("Metric history request {id} failed or timed out");
     }

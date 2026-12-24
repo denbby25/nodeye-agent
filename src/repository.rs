@@ -1,5 +1,7 @@
 mod activity;
 mod agent_data;
+pub(crate) mod history_files;
+mod retention;
 mod statistics;
 pub(crate) use activity::{PROCESS_SAMPLE_INTERVAL_MILLIS, ProcessReading, ProcessUsage};
 
@@ -9,22 +11,23 @@ use nodeye_agent::protocol::{ContainerOperationEvent, DockerPruneResult, MetricB
 use prost::Message;
 use prost_types::Timestamp;
 use sqlx::{
-    QueryBuilder, SqliteConnection, SqlitePool,
+    QueryBuilder, SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
 };
 
 const MILLIS_PER_DAY: i64 = 86_400_000;
-const PRUNE_BATCH_SIZE: i64 = 1_000;
-const PRUNE_JOURNAL_RETENTION_SECONDS: i64 = 7 * 24 * 60 * 60;
 
 #[derive(Clone)]
 pub(crate) struct Repository {
     pub connections: crate::connections::Connections,
     pub events: Option<crate::events::Events>,
     pool: SqlitePool,
+    history_path: std::path::PathBuf,
+    pub(crate) journal: SqlitePool,
     pub(crate) reporting: std::sync::Arc<tokio::sync::Mutex<()>>,
     history_start: std::sync::Arc<std::sync::atomic::AtomicI64>,
     history_prune: std::sync::Arc<tokio::sync::Mutex<()>>,
+    history_cleanup: std::sync::Arc<tokio::sync::Mutex<()>>,
     retention_millis: i64,
 }
 
@@ -39,8 +42,14 @@ impl Repository {
         {
             tokio::fs::create_dir_all(parent).await?;
         }
+        let journal = history_files::open_state(
+            &history_files::sibling(path, ".state.sqlite3"),
+            sqlx::migrate!("./state-migrations"),
+        )
+        .await?;
+        let current = history_files::current_path(&journal, path).await?;
         let options = SqliteConnectOptions::new()
-            .filename(path)
+            .filename(current)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .busy_timeout(Duration::from_millis(500));
@@ -51,18 +60,16 @@ impl Repository {
             .await?;
         sqlx::migrate!().run(&pool).await?;
         let retention_millis = MILLIS_PER_DAY * i64::from(retention_days);
-        {
-            let mut connection = pool.acquire().await?;
-            let cutoff = now_millis() - retention_millis;
-            while prune(&mut connection, cutoff).await? == PRUNE_BATCH_SIZE as u64 {}
-        }
         Ok(Self {
+            history_path: path.to_owned(),
+            journal,
             connections: Default::default(),
             events: None,
             pool,
             reporting: Default::default(),
             history_start: Default::default(),
             history_prune: Default::default(),
+            history_cleanup: Default::default(),
             retention_millis,
         })
     }
@@ -73,7 +80,7 @@ impl Repository {
         )
         .bind(id)
         .bind(request)
-        .execute(&self.pool)
+        .execute(&self.journal)
         .await?;
         Ok(result.rows_affected() == 1)
     }
@@ -82,7 +89,7 @@ impl Repository {
         &self,
         id: &str,
     ) -> Result<Option<(Vec<u8>, Option<Vec<u8>>)>, sqlx::Error> {
-        operation(&self.pool, id).await
+        operation(&self.journal, id).await
     }
 
     pub async fn worker_is_ready(&self, id: &str) -> Result<bool, sqlx::Error> {
@@ -90,7 +97,7 @@ impl Repository {
             "SELECT worker_ready FROM container_operation WHERE id=? AND result IS NULL",
         )
         .bind(id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.journal)
         .await
         .map(Option::unwrap_or_default)
     }
@@ -100,7 +107,7 @@ impl Repository {
         handoff: &[u8],
         event: &ContainerOperationEvent,
     ) -> Result<bool, sqlx::Error> {
-        let mut transaction = self.pool.begin().await?;
+        let mut transaction = self.journal.begin().await?;
         let updated = sqlx::query(
             "UPDATE container_operation SET worker_handoff=?
              WHERE id=? AND worker_ready AND worker_handoff IS NULL AND result IS NULL",
@@ -128,7 +135,7 @@ impl Repository {
         )
         .bind(id)
         .bind(after as i64)
-        .fetch_all(&self.pool)
+        .fetch_all(&self.journal)
         .await?
         .into_iter()
         .map(|bytes| {
@@ -139,13 +146,13 @@ impl Repository {
     }
 
     pub async fn finish_operation(&self, id: &str, result: &[u8]) -> Result<(), sqlx::Error> {
-        finish_operation(&self.pool, id, result).await
+        finish_operation(&self.journal, id, result).await
     }
 
     pub async fn claim_prune(&self, id: &str) -> Result<bool, sqlx::Error> {
         let result = sqlx::query("INSERT INTO docker_prune (id) VALUES (?) ON CONFLICT DO NOTHING")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&self.journal)
             .await?;
         Ok(result.rows_affected() == 1)
     }
@@ -160,7 +167,7 @@ impl Repository {
             "SELECT result FROM docker_prune WHERE id=? AND result IS NOT NULL",
         )
         .bind(id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&self.journal)
         .await?;
         result
             .map(|bytes| DockerPruneResult::decode(bytes.as_slice()))
@@ -172,7 +179,7 @@ impl Repository {
         sqlx::query("UPDATE docker_prune SET result=? WHERE id=? AND result IS NULL")
             .bind(result.encode_to_vec())
             .bind(&result.request_id)
-            .execute(&self.pool)
+            .execute(&self.journal)
             .await?;
         Ok(())
     }
@@ -240,35 +247,8 @@ impl Repository {
             .execute(&mut *tx)
             .await?;
         statistics::store(&mut tx, &rows).await?;
-        prune(&mut tx, now_millis() - self.retention_millis).await?;
-        sqlx::query("DELETE FROM container_operation WHERE created_at < unixepoch() - 2592000")
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM docker_prune WHERE created_at < unixepoch() - ?")
-            .bind(PRUNE_JOURNAL_RETENTION_SECONDS)
-            .execute(&mut *tx)
-            .await?;
         tx.commit().await
     }
-}
-
-async fn prune(connection: &mut SqliteConnection, cutoff: i64) -> Result<u64, sqlx::Error> {
-    sqlx::query("DELETE FROM chart_statistics WHERE start_ms < ? AND last_ms < ?")
-        .bind(cutoff)
-        .bind(cutoff)
-        .execute(&mut *connection)
-        .await?;
-    let result = sqlx::query(
-        "DELETE FROM metric_batches WHERE id IN (
-             SELECT id FROM metric_batches WHERE observed_at_millis < ?
-             ORDER BY observed_at_millis LIMIT ?
-         )",
-    )
-    .bind(cutoff)
-    .bind(PRUNE_BATCH_SIZE)
-    .execute(connection)
-    .await?;
-    Ok(result.rows_affected())
 }
 
 pub(crate) fn now_millis() -> i64 {
@@ -367,13 +347,11 @@ mod tests {
         let path = directory.path().join("agent.sqlite3");
         let old = SqlitePool::connect_with(
             SqliteConnectOptions::new()
-                .filename(&path)
+                .filename(history_files::sibling(&path, ".state.sqlite3"))
                 .create_if_missing(true),
         )
         .await?;
-        sqlx::raw_sql(include_str!("../migrations/0001_agent_state.sql"))
-            .execute(&old)
-            .await?;
+        sqlx::migrate!("./state-migrations").run_to(1, &old).await?;
         sqlx::query("INSERT INTO container_operation (id,request) VALUES ('previous',X'01')")
             .execute(&old)
             .await?;
@@ -399,6 +377,7 @@ mod tests {
         };
         repository.finish_prune(&result).await?;
         repository.pool.close().await;
+        repository.journal.close().await;
 
         let repository = Repository::open(&path, 30).await?;
         assert!(!repository.claim_prune(&id).await?);

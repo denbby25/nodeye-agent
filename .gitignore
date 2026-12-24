@@ -49,6 +49,8 @@
 !/src/recreate/worker.rs
 !/src/repository/activity.rs
 !/src/repository/agent_data.rs
+!/src/repository/history_files.rs
+!/src/repository/retention.rs
 !/src/repository/statistics.rs
 !/src/storage/
 !/src/storage/directory.rs
@@ -64,6 +66,10 @@
 !/event-migrations/*.sql
 !/migrations/
 !/migrations/*.sql
+!/state-migrations/
+!/cursor-migrations/
+!/state-migrations/*.sql
+!/cursor-migrations/*.sql
 !/proto/
 !/proto/nodeye/
 !/proto/nodeye/agent/

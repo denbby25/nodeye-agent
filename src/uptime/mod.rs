@@ -200,7 +200,7 @@ impl Uptime {
             tokio::select! {
                 Ok(()) = changes.changed() => {
                     checks = self.reconcile(&changes.borrow_and_update(), checks);
-                    log::debug!("Applied {} uptime monitor assignments", checks.len());
+                    log::info!("Applied {} uptime monitor assignments", checks.len());
                 }
                 _ = ticks.tick() => {
                     let now = Instant::now();
@@ -358,7 +358,7 @@ impl Uptime {
                 );
             }
             (previous, health) if previous != health => {
-                log::debug!("Uptime monitor {id} changed to {health:?}");
+                log::info!("Uptime monitor {id} changed to {health:?}");
             }
             _ => {}
         }

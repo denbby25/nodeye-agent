@@ -46,7 +46,7 @@ impl Collector {
             match open_engines(&pmu) {
                 Ok(engines) => *state = Device::Active(engines),
                 Err(error) => {
-                    log::debug!("Cannot open i915 GPU counters for {slot}: {error}");
+                    log::warn!("Cannot open i915 GPU counters for {slot}: {error}");
                     return None;
                 }
             }

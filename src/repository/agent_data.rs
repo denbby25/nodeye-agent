@@ -28,6 +28,13 @@ async fn usage(
 
 impl Repository {
     pub(crate) async fn agent_data(&self, include_age: bool) -> Result<AgentData, sqlx::Error> {
+        // Legacy detail reads also open a private handle. Hold the report
+        // guard until it closes so a full clear cannot unlink its file.
+        let _guard = if include_age {
+            Some(self.reporting.lock().await)
+        } else {
+            None
+        };
         // Keep reads independent of the single writer during retention and pruning.
         let options = SqliteConnectOptions::new()
             .filename(self.pool.connect_options().get_filename())
@@ -53,6 +60,7 @@ impl Repository {
             .bind(PROCESS_SAMPLE_INTERVAL_MILLIS)
             .fetch_one(&mut *tx).await?;
         tx.commit().await?;
+        db.close().await?;
         let (events, connections) = tokio::try_join!(
             usage(
                 self.events.as_ref().map(|events| &events.db),
@@ -107,30 +115,58 @@ impl Repository {
             || request.build_cache
         {
             result.rejection = "Invalid history prune options.".into();
+            log::warn!(
+                "Rejected agent history prune {}: invalid options",
+                result.request_id
+            );
         } else if guard.is_err() {
             result.rejection = "History pruning is already in progress.".into();
+            log::warn!(
+                "Rejected agent history prune {}: history prune or result lookup in progress",
+                result.request_id
+            );
         } else {
+            let started = Instant::now();
+            match request.history_keep_days {
+                Some(days) => log::info!(
+                    "Started agent history prune {} (keep {days} days)",
+                    result.request_id
+                ),
+                None => log::info!(
+                    "Started agent history prune {} (clear all history)",
+                    result.request_id
+                ),
+            }
             // A periodic report must never publish a mix of partly cleared databases.
             let _report = self.reporting.lock().await;
-            if let Err(error) = self
-                .remove_history(request.history_keep_days, &mut result)
-                .await
-            {
-                log::warn!("Agent history prune {} failed: {error}", result.request_id);
-            } else {
-                result.rejection.clear();
-            }
-            if request.clear_agent_data {
-                if let Some(events) = &self.events {
-                    events.history_cleared();
+            let removed = match request.history_keep_days {
+                Some(days) => self.remove_history(days, &mut result).await,
+                None => self.clear_history(&mut result).await,
+            };
+            let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
+            let rows = result.history_rows_removed.unwrap_or_default();
+            match removed {
+                Err(error) => log::warn!(
+                    "Agent history prune {} failed after removing {rows} rows in {elapsed:.2} ms: {error}",
+                    result.request_id
+                ),
+                Ok(()) => {
+                    log::info!(
+                        "Agent history prune {} completed (removed {rows} rows in {elapsed:.2} ms)",
+                        result.request_id
+                    );
+                    if request.clear_agent_data {
+                        // Already committed with the active history file names.
+                        return result;
+                    }
+                    result.rejection.clear();
                 }
-                self.connections.history_cleared();
             }
         }
         if let Err(error) = sqlx::query("UPDATE docker_prune SET result=? WHERE id=?")
             .bind(result.encode_to_vec())
             .bind(&result.request_id)
-            .execute(&self.pool)
+            .execute(&self.journal)
             .await
         {
             log::error!(
@@ -139,17 +175,12 @@ impl Repository {
             );
         }
         drop(guard);
-        log::info!(
-            "Agent history prune {} removed {} rows",
-            result.request_id,
-            result.history_rows_removed.unwrap_or_default()
-        );
         result
     }
 
     async fn remove_history(
         &self,
-        days: Option<u32>,
+        days: u32,
         result: &mut DockerPruneResult,
     ) -> Result<(), sqlx::Error> {
         let deadline = Instant::now() + Duration::from_secs(80);
@@ -158,150 +189,18 @@ impl Repository {
             .filename(self.pool.connect_options().get_filename())
             .busy_timeout(Duration::from_secs(2));
         let mut db = SqliteConnection::connect_with(&options).await?;
-        let cutoff = if let Some(days) = days {
-            now_millis() - i64::from(days) * MILLIS_PER_DAY
-        } else {
-            self.attach_history(&mut db).await?;
-            // All three writers use BEGIN IMMEDIATE before checking the cutoff.
-            let tx = db.begin_with("BEGIN IMMEDIATE").await?;
-            let cutoff = now_millis();
-            self.begin_clear(tx, cutoff, result).await?;
-            cutoff
-        };
-        self.remove_before(&mut db, cutoff, days.is_none(), deadline, result)
-            .await
-    }
-
-    async fn attach_history(&self, db: &mut SqliteConnection) -> Result<(), sqlx::Error> {
-        for (pool, sql) in [
-            (
-                self.events.as_ref().map(|events| &events.db),
-                "ATTACH DATABASE ? AS logs",
-            ),
-            (
-                self.connections.pool.as_ref(),
-                "ATTACH DATABASE ? AS network",
-            ),
-        ] {
-            if let Some(pool) = pool {
-                sqlx::query(sql)
-                    .bind(
-                        pool.connect_options()
-                            .get_filename()
-                            .to_string_lossy()
-                            .into_owned(),
-                    )
-                    .execute(&mut *db)
-                    .await?;
-            }
-        }
-        Ok(())
-    }
-
-    async fn begin_clear(
-        &self,
-        mut tx: sqlx::Transaction<'_, sqlx::Sqlite>,
-        cutoff: i64,
-        result: &mut DockerPruneResult,
-    ) -> Result<(), sqlx::Error> {
-        let slot = cutoff / PROCESS_SAMPLE_INTERVAL_MILLIS;
-        // Retire open buckets before new samples can merge with their old totals.
-        let mut rows = sqlx::query("DELETE FROM chart_statistics WHERE start_ms>=? AND last_ms<?")
-            .bind(cutoff - super::statistics::LONG)
-            .bind(cutoff)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        let old_slot =
-            sqlx::query("DELETE FROM process_usage_snapshot WHERE slot=? AND observed_at_millis<?")
-                .bind(slot)
-                .bind(cutoff)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
-        if old_slot > 0 {
-            rows += old_slot
-                + sqlx::query("DELETE FROM process_usage_span WHERE last_slot=?")
-                    .bind(slot)
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected();
-        }
-        if self.events.is_some() {
-            sqlx::query("DELETE FROM logs.failed_login_minute WHERE minute=? AND observed<?")
-                .bind(cutoff / 60_000)
-                .bind(cutoff)
-                .execute(&mut *tx)
-                .await?;
-        }
-        let checkpoint = checkpoint(&mut tx, result, rows).await?;
-        self.history_start
-            .store(cutoff, std::sync::atomic::Ordering::Release);
-        if let Some(events) = &self.events {
-            events.start_history_at(cutoff);
-        }
-        self.connections.start_history_at(cutoff * 1_000);
-        tx.commit().await?;
-        *result = checkpoint;
-        Ok(())
-    }
-
-    async fn remove_before(
-        &self,
-        db: &mut SqliteConnection,
-        cutoff: i64,
-        clear_all: bool,
-        deadline: Instant,
-        result: &mut DockerPruneResult,
-    ) -> Result<(), sqlx::Error> {
-        let mut batches = vec![
-            (
-                "DELETE FROM metric_batches WHERE id IN (
-                SELECT id FROM metric_batches WHERE observed_at_millis < ? LIMIT 1000)",
-                cutoff,
-            ),
-            (
-                "DELETE FROM chart_statistics WHERE (series,width_ms,start_ms) IN (
-                SELECT series,width_ms,start_ms FROM chart_statistics
-                WHERE start_ms < ?1 AND last_ms < ?1 LIMIT 1000)",
-                cutoff,
-            ),
-            (
-                "DELETE FROM process_usage_snapshot WHERE slot IN (
-                SELECT slot FROM process_usage_snapshot WHERE observed_at_millis < ? LIMIT 1000)",
-                cutoff,
-            ),
-            (
-                "DELETE FROM process_usage_span WHERE (last_slot,metric,boot_id,pid,started) IN (
-                SELECT last_slot,metric,boot_id,pid,started FROM process_usage_span
-                WHERE last_slot < ? LIMIT 5000)",
-                cutoff / PROCESS_SAMPLE_INTERVAL_MILLIS,
-            ),
-        ];
-        if clear_all {
-            batches.push((
-                "DELETE FROM docker_event WHERE (observed_at_nanos,resource_type,action,resource_id) IN (
-                    SELECT observed_at_nanos,resource_type,action,resource_id FROM docker_event
-                    WHERE observed_at_nanos < ? LIMIT 1000)",
-                cutoff * 1_000_000,
-            ));
-            if self.events.is_some() {
-                batches.push((
-                    "DELETE FROM logs.event WHERE id IN (
-                    SELECT id FROM logs.event WHERE observed < ? LIMIT 1000)",
-                    cutoff,
-                ));
-            }
-            if self.connections.pool.is_some() {
-                // Use the latest change, since an existing flow can be updated during pruning.
-                batches.push((
-                    "DELETE FROM network.connection WHERE revision IN (
-                    SELECT revision FROM network.connection WHERE revision < ? LIMIT 1000)",
-                    cutoff * 1_000,
-                ));
-            }
-        }
-        for (sql, before) in batches {
+        sqlx::query("ATTACH DATABASE ? AS state")
+            .bind(
+                self.journal
+                    .connect_options()
+                    .get_filename()
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+            .execute(&mut db)
+            .await?;
+        let cutoff = now_millis() - i64::from(days) * MILLIS_PER_DAY;
+        for (sql, before) in super::retention::history_batches(cutoff) {
             loop {
                 if Instant::now() >= deadline {
                     return Err(sqlx::Error::Io(std::io::ErrorKind::TimedOut.into()));
@@ -321,42 +220,6 @@ impl Repository {
                 *result = next;
             }
         }
-        if clear_all {
-            if self.events.is_some() {
-                // Auxiliary security summaries are not additional displayed history rows.
-                for sql in [
-                    "DELETE FROM logs.failed_login_minute WHERE minute IN (
-                        SELECT minute FROM logs.failed_login_minute WHERE minute<=?1/60000 AND observed<?1 LIMIT 1000)",
-                    "DELETE FROM logs.blocked_address WHERE ip IN (
-                        SELECT ip FROM logs.blocked_address WHERE observed<? LIMIT 1000)",
-                ] {
-                    while sqlx::query(sql)
-                        .bind(cutoff)
-                        .execute(&mut *db)
-                        .await?
-                        .rows_affected() == 1000
-                    {
-                        if Instant::now() >= deadline {
-                            return Err(sqlx::Error::Io(std::io::ErrorKind::TimedOut.into()));
-                        }
-                    }
-                }
-            }
-            // Deletes of uncounted pre-upgrade rows can consume increments made
-            // during the clear. Only the fresh rows now remain. Reconcile them
-            // in one write statement, never scanning the old history.
-            sqlx::query(
-                "UPDATE agent_data_counts SET
-                metrics=(SELECT count(*) FROM metric_batches),
-                charts=(SELECT count(*) FROM chart_statistics),
-                samples=(SELECT count(*) FROM process_usage_snapshot),
-                spans=(SELECT count(*) FROM process_usage_span),
-                docker_events=(SELECT count(*) FROM docker_event)
-                WHERE id=1",
-            )
-            .execute(&mut *db)
-            .await?;
-        }
         Ok(())
     }
 }
@@ -369,7 +232,7 @@ async fn checkpoint(
 ) -> Result<DockerPruneResult, sqlx::Error> {
     let mut next = result.clone();
     next.history_rows_removed = Some(result.history_rows_removed.unwrap_or_default() + rows);
-    sqlx::query("UPDATE docker_prune SET result=? WHERE id=? RETURNING id")
+    sqlx::query("UPDATE state.docker_prune SET result=? WHERE id=? RETURNING id")
         .bind(next.encode_to_vec())
         .bind(&result.request_id)
         .fetch_one(db)
@@ -385,7 +248,7 @@ mod tests {
     #[tokio::test]
     async fn counters_track_updates_duplicates_and_retention_without_recounting()
     -> Result<(), Box<dyn std::error::Error>> {
-        use crate::repository::{ProcessReading, ProcessUsage};
+        use crate::repository::{ProcessReading, ProcessUsage, retention::Cleanup};
         use nodeye_agent::protocol::{DockerEvent, ProcessSort};
 
         let dir = tempfile::tempdir()?;
@@ -421,10 +284,13 @@ mod tests {
         tx.rollback().await?;
         assert_eq!(repo.agent_data(true).await?.process_spans, 1);
 
-        // The first write after expiry removes the old samples and span.
+        // Samples are saved independently of the periodic retention check.
         repo.retention_millis = MILLIS_PER_DAY;
         repo.store_process_usage("boot", now_millis(), &usage)
             .await?;
+        assert_eq!(repo.agent_data(true).await?.process_samples, 3);
+        repo.clean(Cleanup::Samples, now_millis()).await?;
+        repo.clean(Cleanup::Spans, now_millis()).await?;
         let after = repo.agent_data(true).await?;
         assert_eq!((after.process_samples, after.process_spans), (1, 1));
         Ok(())
@@ -530,8 +396,9 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let mut repo = Repository::open(&dir.path().join("agent.sqlite"), 30).await?;
         repo.events = Some(crate::events::fixture(dir.path()).await.unwrap());
+        repo.connections.history_path = dir.path().join("connections.sqlite");
         repo.connections.pool = Some(
-            crate::connections::open(&dir.path().join("connections.sqlite"))
+            crate::connections::open(&repo.connections.history_path)
                 .await
                 .unwrap(),
         );
@@ -630,6 +497,16 @@ mod tests {
             .execute(&repo.pool)
             .await?;
         assert_eq!(repo.agent_data(false).await?.metrics.unwrap().rows, 1);
+        let _done = repo.history_cleanup.lock().await;
+        for old in [
+            &repo.history_path,
+            &repo.events.as_ref().unwrap().history_path,
+            &repo.connections.history_path,
+        ] {
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                assert!(!super::super::history_files::sibling(old, suffix).try_exists()?);
+            }
+        }
         Ok(())
     }
 
@@ -645,8 +522,9 @@ mod tests {
         let path = dir.path().join("agent.sqlite");
         let mut repo = Repository::open(&path, 30).await?;
         repo.events = Some(crate::events::fixture(dir.path()).await.unwrap());
+        repo.connections.history_path = dir.path().join("network.sqlite");
         repo.connections.pool = Some(
-            crate::connections::open(&dir.path().join("network.sqlite"))
+            crate::connections::open(&repo.connections.history_path)
                 .await
                 .unwrap(),
         );
@@ -688,29 +566,42 @@ mod tests {
             direction,protocol,status,kernel_state,outcome) VALUES(1,1,'live','src',10,'dest',80,'in','tcp','active','','')")
             .execute(network).await?;
 
-        let mut db =
-            SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path)).await?;
-        repo.attach_history(&mut db).await?;
-        let mut result = DockerPruneResult {
-            request_id: Uuid::new_v4().to_string(),
-            history_rows_removed: Some(0),
-            ..Default::default()
-        };
-        assert!(repo.claim_prune(&result.request_id).await?);
-        let tx = db.begin_with("BEGIN IMMEDIATE").await?;
-        // Queue a flush before publishing the cutoff. Once SQLite releases
-        // the writer it must recheck both the raw batch and chart inputs.
+        let id = Uuid::new_v4().to_string();
+        assert!(repo.claim_prune(&id).await?);
+        // Hold one event connection until the prune has gated the metrics
+        // pool. A queued flush must pick up the new file and filter its input.
+        let held = logs.acquire().await?;
+        let task = repo.clone();
+        let prune = tokio::spawn(async move {
+            task.prune_history(
+                DockerPrune {
+                    clear_agent_data: true,
+                    ..Default::default()
+                },
+                id,
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while logs.size() < logs.options().get_max_connections() || logs.num_idle() > 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await?;
         let writer = repo.clone();
-        let buffered = [sample(at - 1, 80.), sample(at, 10.)].into();
+        let fresh = now_millis() + 60_000;
+        let buffered = [sample(at - 1, 80.), sample(fresh, 10.)].into();
         let flush = writer.store(&buffered);
         tokio::pin!(flush);
         tokio::select! {
-            biased;
             _ = &mut flush => panic!("writer bypassed the prune lock"),
-            result = repo.begin_clear(tx, at, &mut result) => result?,
+            _ = tokio::time::sleep(Duration::from_millis(5)) => {},
         }
+        drop(held);
+        let result = prune.await?;
+        assert!(result.rejection.is_empty(), "{result:?}");
         flush.await?;
-        // The other collectors can commit while the prune is between batches.
+        let at = repo.history_start();
         writer.store_process_usage("boot", at - 1, &usage).await?;
         writer.store_process_usage("boot", at, &usage).await?;
         for nanos in [at * 1_000_000 - 1, at * 1_000_000] {
@@ -733,18 +624,11 @@ mod tests {
         .bind(at)
         .execute(logs)
         .await?;
-        sqlx::query("UPDATE connection SET revision=? WHERE id=1")
+        sqlx::query("INSERT INTO connection(id,revision,flow,source,source_port,destination,destination_port,
+            direction,protocol,status,kernel_state,outcome) VALUES(1,?,'live','src',10,'dest',80,'in','tcp','active','','')")
             .bind(at * 1000)
             .execute(network)
             .await?;
-        repo.remove_before(
-            &mut db,
-            at,
-            true,
-            Instant::now() + Duration::from_secs(5),
-            &mut result,
-        )
-        .await?;
 
         let data = repo.agent_data(false).await?;
         assert_eq!(data.metrics.unwrap().rows, 1);
@@ -765,7 +649,7 @@ mod tests {
             sqlx::query_scalar::<_, i64>("SELECT observed_at_millis FROM metric_batches")
                 .fetch_one(&repo.pool)
                 .await?,
-            at
+            fresh
         );
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT first_slot FROM process_usage_span")

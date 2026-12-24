@@ -1013,7 +1013,7 @@ mod tests {
         );
         let job = worker::Job {
             id,
-            database: database.clone(),
+            database: agent.journal.connect_options().get_filename().to_owned(),
             expires: SystemTime::now() + RECOVERY_BUDGET + Duration::from_secs(20),
         };
         let handoff = worker::Handoff {

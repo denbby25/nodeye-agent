@@ -404,14 +404,14 @@ mod tests {
         sqlx::query("UPDATE event SET observed=1")
             .execute(&events.db)
             .await?;
-        events.prune().await?;
+        events.prune_batch(now()).await?;
         assert_ne!(before, events.revision());
         Ok(())
     }
 
     #[tokio::test]
-    async fn upgrade_trims_existing_history_then_replaces_oldest_at_capacity() -> Result<(), Error>
-    {
+    async fn scheduled_cleanup_trims_existing_history_and_replaces_oldest_at_capacity()
+    -> Result<(), Error> {
         let temp = tempfile::tempdir()?;
         let db = sqlx::SqlitePool::connect_with(
             sqlx::sqlite::SqliteConnectOptions::new()
@@ -436,12 +436,21 @@ mod tests {
             sqlx::query_as::<_, (i64, i64, i64)>(history)
                 .fetch_one(&events.db)
                 .await?,
+            (101_001, 1, 101_001)
+        );
+        assert_eq!(events.prune_batch(now()).await?, 1000);
+        assert_eq!(events.prune_batch(now()).await?, 1);
+        assert_eq!(
+            sqlx::query_as::<_, (i64, i64, i64)>(history)
+                .fetch_one(&events.db)
+                .await?,
             (100_000, 1002, 101_001)
         );
         let latest = || entry(at, "app", "latest", None, true);
         events
             .save("journal", "next", vec![latest(), latest()])
             .await?;
+        assert_eq!(events.prune_batch(now()).await?, 1);
         assert_eq!(
             sqlx::query_as::<_, (i64, i64, i64)>(history)
                 .fetch_one(&events.db)
@@ -493,6 +502,7 @@ mod tests {
             .map(|(message, time)| entry(time, service, message, None, true));
             events.save("journal", service, batch.into()).await?;
         }
+        assert_eq!(events.prune_batch(now()).await?, 4);
         for category in ["kernel", "other", "privilege"] {
             let page = events
                 .read(ReadServerEvents {
@@ -555,6 +565,7 @@ mod tests {
                 vec![failed(at), blocked(at, 2), blocked(old + 60_000, 2)],
             )
             .await?;
+        events.prune_batch(now()).await?;
         let page = events.read(Default::default()).await?;
         assert_eq!(page.rows.len(), 2);
         assert_eq!((page.failed_logins, page.blocked_ips), (3, 2));
@@ -563,12 +574,12 @@ mod tests {
         let page = events.read(Default::default()).await?;
         assert_eq!((page.failed_logins, page.blocked_ips), (1, 1));
         let before = events.revision();
-        events.prune().await?;
+        events.prune_batch(now()).await?;
         assert_ne!(events.revision(), before);
         let page = events.read(Default::default()).await?;
         assert_eq!((page.failed_logins, page.blocked_ips), (1, 1));
         events.days = 1;
-        events.prune().await?;
+        events.prune_batch(now()).await?;
         let page = events.read(Default::default()).await?;
         assert_eq!((page.failed_logins, page.blocked_ips), (0, 0));
         let totals = sqlx::query_as::<_, (i64, i64)>(
@@ -581,7 +592,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cursor_failure_rolls_back_eviction_and_security_totals() -> Result<(), Error> {
+    async fn cursor_failure_rolls_back_inserts_and_security_totals() -> Result<(), Error> {
         let temp = tempfile::tempdir()?;
         let events = fixture(temp.path()).await?;
         sqlx::query("UPDATE event_limit SET max_rows=1")
@@ -600,7 +611,7 @@ mod tests {
             .save("journal", "first", vec![failed("alice")])
             .await?;
         let before = events.revision();
-        sqlx::query("CREATE TRIGGER fail_position BEFORE INSERT ON position BEGIN SELECT RAISE(ABORT,'test'); END")
+        sqlx::query("CREATE TRIGGER cursors.fail_position BEFORE INSERT ON position BEGIN SELECT RAISE(ABORT,'test'); END")
             .execute(&events.db).await?;
         let block = entry(now(), "kernel", "[UFW BLOCK] SRC=192.0.2.1", None, true);
         assert!(
@@ -700,7 +711,7 @@ mod tests {
         sqlx::query("UPDATE event SET observed=1")
             .execute(&events.db)
             .await?;
-        events.prune().await?;
+        events.prune_batch(now()).await?;
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT count(*) FROM event")
                 .fetch_one(&events.db)

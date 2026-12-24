@@ -14,6 +14,8 @@
 !src/recreate/worker.rs
 !src/repository/activity.rs
 !src/repository/agent_data.rs
+!src/repository/history_files.rs
+!src/repository/retention.rs
 !src/repository/statistics.rs
 !src/storage/directory.rs
 !src/vulnerabilities/batched.rs
@@ -26,6 +28,8 @@
 !src/uptime/checks/*.rs
 !proto/nodeye/agent/v1/*.proto
 !migrations/*.sql
+!state-migrations/*.sql
+!cursor-migrations/*.sql
 !docker/agent.toml
 !LICENSE
 !docs/licenses/trivy/LICENSE

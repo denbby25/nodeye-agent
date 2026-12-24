@@ -3,27 +3,30 @@ use nodeye_agent::protocol::ServerEvent;
 use sqlx::SqliteConnection;
 use std::sync::atomic::Ordering;
 
-// Run before collection starts and inside each write transaction. Startup can
-// encounter older databases above the limit, so keep each delete bounded.
-pub(super) async fn trim(db: &mut SqliteConnection) -> Result<(), sqlx::Error> {
-    while let Some((category, excess)) = sqlx::query_as::<_, (String, i64)>(
-        "SELECT category, min(retained - max_rows, 1000)
-         FROM event_limit WHERE retained > max_rows LIMIT 1",
+// Expiration has already updated the per-category counts in this transaction.
+async fn trim(db: &mut SqliteConnection) -> Result<u64, sqlx::Error> {
+    let mut removed = 0;
+    let excess = sqlx::query_as::<_, (String, i64)>(
+        "SELECT category, retained - max_rows FROM event_limit WHERE retained > max_rows",
     )
-    .fetch_optional(&mut *db)
-    .await?
-    {
-        sqlx::query(
+    .fetch_all(&mut *db)
+    .await?;
+    for (category, count) in excess {
+        removed += sqlx::query(
             "DELETE FROM event WHERE id IN (
                 SELECT id FROM event WHERE category=? ORDER BY observed,id LIMIT ?
             )",
         )
         .bind(category)
-        .bind(excess)
+        .bind(count.min(1_000 - removed as i64))
         .execute(&mut *db)
-        .await?;
+        .await?
+        .rows_affected();
+        if removed >= 1_000 {
+            break;
+        }
     }
-    Ok(())
+    Ok(removed)
 }
 
 // Only accepted writes reach here, including increments to a grouped row.
@@ -56,36 +59,31 @@ pub(super) async fn record(db: &mut SqliteConnection, e: &ServerEvent) -> Result
 }
 
 impl Events {
-    pub(super) async fn prune(&self) -> Result<(), sqlx::Error> {
-        let cutoff = self.cutoff();
-        loop {
-            let mut tx = self.db.begin().await?;
-            let mut changed = false;
-            let mut more = false;
-            for query in [
-                "DELETE FROM event WHERE id IN (SELECT id FROM event WHERE observed<? LIMIT 1000)",
-                "DELETE FROM failed_login_minute WHERE minute IN (
-                    SELECT minute FROM failed_login_minute WHERE minute<=?1/60000 AND observed<?1 LIMIT 1000
-                )",
-                "DELETE FROM blocked_address WHERE ip IN (
-                    SELECT ip FROM blocked_address WHERE observed<? LIMIT 1000
-                )",
-            ] {
-                let deleted = sqlx::query(query)
-                    .bind(cutoff)
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected();
-                changed |= deleted > 0;
-                more |= deleted == 1000;
-            }
-            tx.commit().await?;
-            if changed {
-                self.revision.fetch_add(1, Ordering::Relaxed);
-            }
-            if !more {
-                return Ok(());
-            }
+    pub(crate) async fn prune_batch(&self, now: i64) -> Result<u64, sqlx::Error> {
+        let cutoff = now - i64::from(self.days) * 86_400_000;
+        let mut tx = self.db.begin().await?;
+        let mut removed = 0;
+        for query in [
+            "DELETE FROM event WHERE id IN (SELECT id FROM event WHERE observed<? LIMIT 1000)",
+            "DELETE FROM failed_login_minute WHERE minute IN (
+                SELECT minute FROM failed_login_minute WHERE minute<=?1/60000 AND observed<?1 LIMIT 1000
+            )",
+            "DELETE FROM blocked_address WHERE ip IN (
+                SELECT ip FROM blocked_address WHERE observed<? LIMIT 1000
+            )",
+        ] {
+            let deleted = sqlx::query(query)
+                .bind(cutoff)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            removed += deleted;
         }
+        removed += trim(&mut tx).await?;
+        tx.commit().await?;
+        if removed > 0 {
+            self.revision.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(removed)
     }
 }

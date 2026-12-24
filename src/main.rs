@@ -80,8 +80,9 @@ async fn serve(log_zone: Option<watch::Sender<Tz>>) -> Result<(), Box<dyn Error>
     let authorization = config.server_authorization()?;
     let telemetry = session::Telemetry::new(log_zone);
     let mut repository = Repository::open(&config.database_path, config.retention_days).await?;
-    repository.connections = connections::Connections::start(&config, &enrollment).await;
-    match events::Events::start(&config, &enrollment).await {
+    repository.connections =
+        connections::Connections::start(&config, &enrollment, &repository.journal).await;
+    match events::Events::start(&config, &enrollment, &repository.journal).await {
         Ok(events) => repository.events = Some(events),
         Err(error) => log::warn!("Server events unavailable: {error}"),
     }
@@ -98,6 +99,7 @@ async fn serve(log_zone: Option<watch::Sender<Tz>>) -> Result<(), Box<dyn Error>
         }
     };
     let collected = tokio::select! {
+        result = repository.run_retention() => result,
         result = collector::run(&config, &repository, &telemetry, shutdown) => result,
         _ = session::run(&config, &repository, &telemetry, uptime.clone(), server_endpoint, authorization, &enrollment) => Ok(()),
     };

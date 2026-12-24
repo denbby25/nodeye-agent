@@ -5,6 +5,8 @@ FROM rust:1.100-bookworm AS build
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY migrations ./migrations
+COPY state-migrations ./state-migrations
+COPY cursor-migrations ./cursor-migrations
 COPY connection-migrations ./connection-migrations
 COPY event-migrations ./event-migrations
 COPY src ./src

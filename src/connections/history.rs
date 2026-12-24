@@ -8,9 +8,6 @@ use std::{
     },
 };
 
-const MAX_ROWS: i64 = 500_000;
-const RETENTION: i64 = 30 * 86_400_000_000;
-
 pub(super) enum Event {
     Begin,
     Observed(Flow, &'static str, i64),
@@ -229,36 +226,7 @@ impl Writer {
                 }
             }
         }
-        trim(&mut tx, MAX_ROWS).await?;
         tx.commit().await
-    }
-}
-
-async fn trim(db: &mut SqliteConnection, limit: i64) -> Result<(), sqlx::Error> {
-    let retained: i64 = sqlx::query_scalar("SELECT retained FROM retention")
-        .fetch_one(&mut *db)
-        .await?;
-    if retained > limit {
-        sqlx::query("DELETE FROM connection WHERE revision IN (SELECT revision FROM connection ORDER BY revision LIMIT ?)")
-            .bind(retained-limit).execute(db).await?;
-    }
-    Ok(())
-}
-
-pub(super) async fn prune(db: &SqlitePool, now: i64) -> Result<(), sqlx::Error> {
-    loop {
-        let deleted = sqlx::query(
-            "DELETE FROM connection WHERE revision IN
-            (SELECT revision FROM connection WHERE revision < ? ORDER BY revision LIMIT 1000)",
-        )
-        .bind(now - RETENTION)
-        .execute(db)
-        .await?
-        .rows_affected();
-        if deleted < 1000 {
-            return Ok(());
-        }
-        tokio::task::yield_now().await;
     }
 }
 
@@ -266,6 +234,7 @@ pub(super) async fn prune(db: &SqlitePool, now: i64) -> Result<(), sqlx::Error> 
 mod tests {
     use super::*;
     use crate::connections::{
+        Connections, RETENTION,
         flow::{Interfaces, Tuple},
         open, query,
     };
@@ -741,7 +710,11 @@ mod tests {
             )
             .await
             .unwrap();
-        prune(&db, now).await.unwrap();
+        let connections = Connections {
+            pool: Some(db.clone()),
+            ..Default::default()
+        };
+        assert_eq!(connections.prune_batch(now).await.unwrap(), 1);
         let retained =
             || sqlx::query_scalar::<_, i64>("SELECT retained FROM retention").fetch_one(&db);
         assert_eq!(retained().await.unwrap(), 3);
@@ -751,7 +724,7 @@ mod tests {
             ..recent()
         };
         assert_eq!(query::read(&db, hour).await.unwrap().rows.len(), 2);
-        trim(&mut db.acquire().await.unwrap(), 1).await.unwrap();
+        assert_eq!(connections.prune_to_limit(now, 1).await.unwrap(), 2);
         assert_eq!(retained().await.unwrap(), 1);
         assert_eq!(query::read(&db, recent()).await.unwrap().rows[0].id, now);
     }

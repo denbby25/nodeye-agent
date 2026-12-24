@@ -54,7 +54,11 @@ impl RemoteDocker {
     ) -> Self {
         Self {
             socket: config.docker_socket.to_string_lossy().into_owned(),
-            database_path: config.database_path.clone(),
+            database_path: repository
+                .journal
+                .connect_options()
+                .get_filename()
+                .to_owned(),
             repository,
             inventory_changed,
             execution: Arc::new(Semaphore::new(1)),
@@ -100,13 +104,13 @@ impl RemoteDocker {
             reply.update_available = Some(!checked.matches);
             reply.current_digest = checked.current;
             reply.registry_digest = Some(checked.registry);
-            log::debug!(
+            log::info!(
                 "Docker image check {} completed (update available: {})",
                 reply.request_id,
                 !checked.matches
             );
         } else {
-            log::debug!("Docker image check {} was inconclusive", reply.request_id);
+            log::warn!("Docker image check {} was inconclusive", reply.request_id);
         }
         reply
     }
@@ -114,7 +118,7 @@ impl RemoteDocker {
     pub fn close_logs(&self, stream: &str) {
         if let Some(task) = self.logs.lock().expect("log tasks").remove(stream) {
             task.abort();
-            log::debug!("Closed Docker log stream {stream}");
+            log::info!("Closed Docker log stream {stream}");
         }
     }
 
@@ -133,7 +137,7 @@ impl RemoteDocker {
             return;
         }
         if logs.len() >= 8 || !docker_id(&target) || request.resume_after.is_some() {
-            log::debug!("Docker log stream {id} was rejected");
+            log::warn!("Docker log stream {id} was rejected");
             let _ = sender.try_send(log_end(
                 id,
                 Some(error(
@@ -156,7 +160,7 @@ impl RemoteDocker {
         };
         let sender = sender.clone();
         logs.insert(id.clone(), tokio::spawn(async move {
-            log::debug!("Opened Docker log stream {id}");
+            log::info!("Opened Docker log stream {id}");
             let options = LogsOptions {
                 stdout: true, stderr: true, follow: request.follow, timestamps: true,
                 tail: request.tail_lines.clamp(1, 200).to_string(), ..Default::default()
@@ -195,7 +199,7 @@ impl RemoteDocker {
                         resume_cursor: Vec::new(),
                     });
                     if sender.try_send(log_frame(id.clone(), event)).is_err() {
-                        log::debug!("Docker log stream {id} lost its receiver");
+                        log::warn!("Docker log stream {id} lost its receiver");
                         return;
                     }
                 }
@@ -204,7 +208,7 @@ impl RemoteDocker {
             if let Some(error) = &end {
                 log::warn!("Docker log stream {id} ended ({:?})", error.code());
             } else {
-                log::debug!("Docker log stream {id} ended");
+                log::info!("Docker log stream {id} ended");
             }
             let _ = time::timeout(Duration::from_secs(2), sender.send(log_end(id, end))).await;
         }));
@@ -260,6 +264,7 @@ impl RemoteDocker {
         sender: &mpsc::Sender<AgentFrame>,
     ) {
         if Uuid::parse_str(&request.request_id).is_err() {
+            log::warn!("Rejected prune request with an invalid ID");
             return;
         }
         let mut result = DockerPruneResult {
@@ -273,7 +278,7 @@ impl RemoteDocker {
         match self.repository.claim_prune(&result.request_id).await {
             Ok(true) => {}
             Ok(false) => {
-                log::debug!(
+                log::info!(
                     "Looking up the existing result for prune {}",
                     result.request_id
                 );
@@ -283,7 +288,9 @@ impl RemoteDocker {
             Err(error) => {
                 log::error!("Could not journal prune {}: {error}", result.request_id);
                 result.rejection = "The agent could not journal this action.".into();
-                let _ = sender.try_send(prune_frame(result));
+                if let Err(error) = sender.try_send(prune_frame(result)) {
+                    log::warn!("Could not queue prune rejection: {error}");
+                }
                 return;
             }
         }
@@ -296,8 +303,7 @@ impl RemoteDocker {
                     .prune_history(request, result.request_id)
                     .await;
                 crate::session::report_agent_data(&service.repository, &sender).await;
-                let _ =
-                    time::timeout(Duration::from_secs(2), sender.send(prune_frame(result))).await;
+                queue_prune_result(&sender, result).await;
             });
             return;
         }
@@ -333,11 +339,12 @@ impl RemoteDocker {
             return;
         }
         match self.repository.prune_result(id).await {
-            Ok(Some(result)) => {
-                let _ = sender.try_send(prune_frame(result));
-            }
+            Ok(Some(result)) => match sender.try_send(prune_frame(result)) {
+                Ok(()) => log::info!("Queued stored prune result {id}"),
+                Err(error) => log::warn!("Could not queue stored prune result {id}: {error}"),
+            },
             Ok(None) => {}
-            Err(error) => log::warn!("Could not read Docker prune result {id}: {error}"),
+            Err(error) => log::warn!("Could not read prune result {id}: {error}"),
         }
     }
 
@@ -363,7 +370,7 @@ impl RemoteDocker {
                 );
             }
         }
-        let _ = time::timeout(Duration::from_secs(2), sender.send(prune_frame(result))).await;
+        queue_prune_result(sender, result).await;
     }
 
     /// Wait for the active mutation to release its journal entry before reporting the outcome.
@@ -698,6 +705,15 @@ impl RemoteDocker {
             ),
             Ok(Err(_)) | Err(_) => unknown(),
         }
+    }
+}
+
+async fn queue_prune_result(sender: &mpsc::Sender<AgentFrame>, result: DockerPruneResult) {
+    let id = result.request_id.clone();
+    match time::timeout(Duration::from_secs(2), sender.send(prune_frame(result))).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => log::warn!("Could not queue prune result {id}: agent stream closed"),
+        Err(_) => log::warn!("Timed out queuing prune result {id} after 2 seconds"),
     }
 }
 

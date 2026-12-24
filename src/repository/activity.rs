@@ -204,20 +204,6 @@ impl Repository {
             .execute(&mut *tx)
             .await?;
         }
-        // Bound catch-up work after an agent has been offline.
-        let cutoff = now_millis() - self.retention_millis;
-        sqlx::query("DELETE FROM process_usage_snapshot WHERE observed_at_millis < ?")
-            .bind(cutoff)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(
-            "DELETE FROM process_usage_span WHERE (last_slot, metric, boot_id, pid, started) IN (
-                 SELECT last_slot, metric, boot_id, pid, started FROM process_usage_span
-                 WHERE last_slot < (SELECT min(slot) FROM process_usage_snapshot) LIMIT 20000
-             )",
-        )
-        .execute(&mut *tx)
-        .await?;
         tx.commit().await
     }
 
@@ -239,17 +225,6 @@ impl Repository {
         .bind(&event.action)
         .bind(&event.resource_id)
         .bind(&event.name)
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "DELETE FROM docker_event
-             WHERE (observed_at_nanos, resource_type, action, resource_id) IN (
-                 SELECT observed_at_nanos, resource_type, action, resource_id FROM docker_event
-                 ORDER BY observed_at_nanos DESC, resource_type DESC, action DESC, resource_id DESC
-                 LIMIT -1 OFFSET ?
-             )",
-        )
-        .bind(DOCKER_EVENT_LIMIT as i64)
         .execute(&mut *tx)
         .await?;
         tx.commit().await
@@ -776,6 +751,18 @@ mod tests {
             repository.store_docker_event(time, &event).await?;
             repository.store_docker_event(time, &event).await?;
         }
+        let stored = || {
+            sqlx::query_scalar::<_, i64>("SELECT docker_events FROM agent_data_counts")
+                .fetch_one(&repository.pool)
+        };
+        assert_eq!(stored().await?, DOCKER_EVENT_LIMIT as i64 + 1);
+        repository
+            .clean(
+                crate::repository::retention::Cleanup::DockerEvents,
+                now_millis(),
+            )
+            .await?;
+        assert_eq!(stored().await?, DOCKER_EVENT_LIMIT as i64);
         let result = repository
             .activity(Some(Query::DockerEvents(ReadDockerEvents {})))
             .await?;
