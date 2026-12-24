@@ -1,6 +1,12 @@
 use nodeye_agent::protocol::{NetworkConnection, NetworkConnections, ReadNetworkConnections};
-use nodeye_monitoring::activity::CONNECTION_LIMIT;
-use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, sqlite::SqliteRow};
+use nodeye_monitoring::activity::{CONNECTION_LIMIT, connection_page_size};
+use sqlx::{Column, QueryBuilder, Row, Sqlite, SqlitePool, sqlite::SqliteRow};
+
+// Match the endpoints shown by the client, ignoring the initiating port.
+const GROUP_KEY: &str = "direction, coalesce(direction_unknown, 0), protocol, status,
+    destination_port,
+    CASE WHEN direction = 'inbound' THEN destination ELSE coalesce(translated_source, source) END,
+    CASE WHEN direction = 'inbound' THEN source ELSE destination END";
 
 fn connection(row: SqliteRow) -> Result<NetworkConnection, sqlx::Error> {
     let id = row.try_get("id")?;
@@ -26,17 +32,39 @@ fn connection(row: SqliteRow) -> Result<NetworkConnection, sqlx::Error> {
         kernel_state: row.try_get("kernel_state")?,
         status: row.try_get("status")?,
         outcome: row.try_get("outcome")?,
+        group_count: if row.columns().iter().any(|c| c.name() == "group_count") {
+            Some(row.try_get("group_count")?)
+        } else {
+            None
+        },
     })
 }
 
 fn selection(q: &ReadNetworkConnections, floor: i64, removed: bool) -> QueryBuilder<Sqlite> {
-    let mut sql = QueryBuilder::<Sqlite>::new(if removed { "SELECT id" } else { "SELECT *" });
+    let grouped = q.grouped && !removed;
+    let mut sql = QueryBuilder::<Sqlite>::new(if removed {
+        "SELECT id"
+    } else if grouped {
+        "SELECT connection.*, groups.group_count FROM (
+            SELECT max(revision) AS latest, count(*) AS group_count"
+    } else {
+        "SELECT *"
+    });
     sql.push(" FROM connection WHERE revision >= ")
         .push_bind(floor);
-    if let Some(before) = q.before {
+    if let Some(anchor) = q.group_revision {
+        sql.push(" AND (")
+            .push(GROUP_KEY)
+            .push(") = (SELECT ")
+            .push(GROUP_KEY)
+            .push(" FROM connection WHERE revision = ")
+            .push_bind(anchor)
+            .push(")");
+    }
+    if !grouped && let Some(before) = q.before {
         sql.push(" AND revision < ").push_bind(before);
     }
-    if let Some(after) = q.after {
+    if !grouped && let Some(after) = q.after {
         sql.push(" AND revision > ").push_bind(after);
         if removed {
             // Newly created rows cannot be in the client's previous window.
@@ -94,8 +122,31 @@ fn selection(q: &ReadNetworkConnections, floor: i64, removed: bool) -> QueryBuil
         }
         sql.push(")");
     }
-    sql.push(" ORDER BY revision DESC LIMIT ")
-        .push_bind((CONNECTION_LIMIT + 1) as i64);
+    let limit = if removed {
+        CONNECTION_LIMIT
+    } else {
+        connection_page_size(q)
+    };
+    if grouped {
+        // Apply the cursor to each group's newest revision, after counting
+        // every matching connection in the interval.
+        sql.push(" GROUP BY ").push(GROUP_KEY);
+        if let Some(before) = q.before {
+            sql.push(" HAVING max(revision) < ").push_bind(before);
+        }
+        if let Some(after) = q.after {
+            sql.push(" HAVING max(revision) > ").push_bind(after);
+        }
+        sql.push(" ORDER BY latest DESC LIMIT ")
+            .push_bind((limit + 1) as i64)
+            .push(
+                ") AS groups JOIN connection ON connection.revision = groups.latest
+                ORDER BY connection.revision DESC",
+            );
+    } else {
+        sql.push(" ORDER BY revision DESC LIMIT ")
+            .push_bind((limit + 1) as i64);
+    }
     sql
 }
 
@@ -143,14 +194,15 @@ pub(super) async fn read(
         .fetch_all(&mut *tx)
         .await?;
     tx.commit().await?;
-    let more = result.len() > CONNECTION_LIMIT;
+    let size = connection_page_size(&q);
+    let more = result.len() > size;
     if more && q.after.is_some() {
         // A full head already contains the newest matching rows. Its last
         // revision is the next exclusive cursor even after a large burst.
         reset = true;
         removed.clear();
     }
-    result.truncate(CONNECTION_LIMIT);
+    result.truncate(size);
     Ok(NetworkConnections {
         rows: result,
         revision,

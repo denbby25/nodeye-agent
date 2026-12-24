@@ -623,6 +623,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn grouped_pages_count_before_paging_and_keep_details_accessible() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(&dir.path().join("history")).await.unwrap();
+        let mut writer = Writer::default();
+        let now = chrono::Utc::now().timestamp_micros();
+        let mut batch = (1..=41).map(|id| event(id, 1, now)).collect::<Vec<_>>();
+        for id in 42..=61 {
+            let mut flow = flow(id, Some(1));
+            flow.original.destination.set_port(60000 + id as u16);
+            batch.push(Event::Observed(flow, "inbound", now));
+        }
+        writer.apply(&db, &batch).await.unwrap();
+        let request = ReadNetworkConnections {
+            grouped: true,
+            limit: Some(20),
+            ..recent()
+        };
+        let first = query::read(&db, request.clone()).await.unwrap();
+        assert_eq!(first.rows.len(), 20);
+        assert!(first.more);
+        let last = query::read(
+            &db,
+            ReadNetworkConnections {
+                before: Some(first.rows.last().unwrap().revision),
+                ..request.clone()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!last.more);
+        assert_eq!(last.rows.len(), 1);
+        let group = &last.rows[0];
+        assert_eq!(group.group_count, Some(41));
+        assert_eq!(group.revision, now + 40);
+        let mut details = ReadNetworkConnections {
+            grouped: false,
+            group_revision: Some(group.revision),
+            ..request
+        };
+        for count in [20, 20, 1] {
+            let page = query::read(&db, details.clone()).await.unwrap();
+            assert_eq!(page.rows.len(), count);
+            assert_eq!(page.more, count == 20);
+            assert!(page.rows.iter().all(|row| row.destination_port == 60000));
+            details.before = Some(page.rows.last().unwrap().revision);
+        }
+        let legacy = query::read(&db, recent()).await.unwrap();
+        assert_eq!(legacy.rows.len(), 40);
+        assert!(legacy.rows.iter().all(|row| row.group_count.is_none()));
+    }
+
+    #[tokio::test]
     async fn exclusive_cursors_cover_moves_filter_removals_and_bursts() {
         let dir = tempfile::tempdir().unwrap();
         let db = open(&dir.path().join("history")).await.unwrap();
