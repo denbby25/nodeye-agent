@@ -2,6 +2,7 @@
 //! multicasts so there is no blind interval between snapshot and subscription.
 use super::flow::{Flow, Interfaces, Tuple};
 use super::history::Event;
+use super::sockets::Sockets;
 use nix::{
     ifaddrs::getifaddrs,
     libc,
@@ -106,6 +107,7 @@ fn decode(attrs: &[u8], destroy: bool) -> Option<Flow> {
         .or_else(|| attr(orig, 3))
         .or_else(|| attr(response, 3));
     Some(Flow {
+        socket: None,
         kernel_id: be32(attrs, 12)?,
         zone: zone
             .and_then(|v| v.try_into().ok())
@@ -159,16 +161,23 @@ pub(super) fn listen(tx: &mpsc::Sender<Event>) -> io::Result<()> {
     )?;
     let fd = socket;
     let mut interfaces_now = Interfaces::default();
+    let mut sockets = None;
+    let mut refreshed = Instant::now();
     let mut seq = 0u32;
     let mut dumping = false;
     let mut deadline = Instant::now();
     let mut buf = vec![0; 65536];
     while !tx.is_closed() {
+        if sockets.is_some() && !dumping && refreshed.elapsed() >= Duration::from_secs(2) {
+            sockets = None;
+        }
         if Instant::now() >= deadline {
             if dumping {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             interfaces_now = interfaces()?;
+            sockets = Sockets::read().ok();
+            refreshed = Instant::now();
             seq = seq.wrapping_add(1);
             emit(tx, Event::Begin)?;
             send_dump(&fd, seq)?;
@@ -208,9 +217,21 @@ pub(super) fn listen(tx: &mpsc::Sender<Event>) -> io::Result<()> {
                     deadline = Instant::now() + Duration::from_secs(300);
                 }
             } else if matches!(kind, CT_NEW | CT_DELETE)
-                && let Some(flow) = msg.get(4..).and_then(|a| decode(a, kind == CT_DELETE))
+                && let Some(mut flow) = msg.get(4..).and_then(|a| decode(a, kind == CT_DELETE))
                 && let Some(direction) = interfaces_now.direction(&flow)
             {
+                if flow.tcp == Some(3) && !flow.destroy && !flow.translated() {
+                    // A NEW event already in ESTABLISHED can be a loose pickup.
+                    // Bound procfs scans even during a burst of new entries.
+                    let pickup = flags & libc::NLM_F_CREATE as u16 != 0;
+                    if pickup && refreshed.elapsed() >= Duration::from_secs(2) {
+                        sockets = Sockets::read().ok();
+                        refreshed = Instant::now();
+                    }
+                    if let Some(sockets) = &sockets {
+                        flow.socket = sockets.lookup(&flow, direction);
+                    }
+                }
                 emit(
                     tx,
                     Event::Observed(flow, direction, chrono::Utc::now().timestamp_micros()),

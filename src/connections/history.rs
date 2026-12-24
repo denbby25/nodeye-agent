@@ -24,6 +24,45 @@ struct Active {
     status: String,
     outcome: String,
     expires: Option<i64>,
+    direction: String,
+    direction_unknown: Option<bool>,
+    socket_key: Option<String>,
+}
+
+// A SYN or SYN-ACK establishes the initiator. A midstream entry may
+// instead begin with a reply, even when conntrack marks it ASSURED.
+async fn resolve(
+    db: &mut SqliteConnection,
+    flow: &Flow,
+    orientation: &str,
+    prior: Option<&Active>,
+) -> Result<Option<String>, sqlx::Error> {
+    if let Some(old) = prior {
+        if old.direction_unknown == Some(false)
+            || matches!(old.kernel_state.as_str(), "SYN_SENT" | "SYN_RECV")
+        {
+            return Ok(Some(old.direction.clone()));
+        }
+        if flow.destroy || matches!(flow.tcp, Some(4..=8)) {
+            return Ok((old.direction_unknown != Some(true)).then(|| old.direction.clone()));
+        }
+    }
+    if flow.tcp.is_none() || matches!(flow.tcp, Some(1 | 2)) || flow.translated() {
+        return Ok(Some(orientation.to_owned()));
+    }
+    let Some(socket) = &flow.socket else {
+        return Ok(None);
+    };
+    // A recreated conntrack entry can have a new id and reversed tuples.
+    // Never transfer evidence based on a reused port or tuple alone.
+    let previous = sqlx::query_scalar::<_, String>(
+        "SELECT direction FROM connection WHERE socket_key=? AND direction_unknown=0
+         ORDER BY revision DESC LIMIT 1",
+    )
+    .bind(&socket.key)
+    .fetch_optional(db)
+    .await?;
+    Ok(previous.or_else(|| socket.direction.map(String::from)))
 }
 
 impl Writer {
@@ -36,16 +75,29 @@ impl Writer {
         &mut self,
         db: &mut SqliteConnection,
         flow: &Flow,
-        direction: &str,
+        orientation: &str,
         now: i64,
     ) -> Result<(), sqlx::Error> {
         let key = flow.key();
         let prior: Option<Active> = sqlx::query_as(
-            "SELECT id,kernel_state,status,outcome,expires FROM connection WHERE flow=?",
+            "SELECT id,kernel_state,status,outcome,expires,direction,direction_unknown,socket_key FROM connection WHERE flow=?",
         )
         .bind(&key)
         .fetch_optional(&mut *db)
         .await?;
+        let resolved = resolve(db, flow, orientation, prior.as_ref()).await?;
+        let unknown = resolved.is_none();
+        let direction = resolved.as_deref().unwrap_or(orientation);
+        let socket_key = flow.socket.as_ref().map(|s| s.key.as_str());
+        // Keep the raw kernel key for subsequent updates and destroy events.
+        // Only a direct socket can reverse, so NAT fields remain unchanged.
+        let tuple = if orientation == direction {
+            flow.original
+        } else {
+            flow.reply
+        };
+        let src = tuple.source;
+        let dst = tuple.destination;
         let state = flow.kernel_state();
         let expires = flow.timeout.map(|s| now + i64::from(s) * 1_000_000);
         if let Some(old) = prior {
@@ -56,7 +108,15 @@ impl Writer {
             } else {
                 flow.classify(Some(&old.status), expired)
             };
-            if old.kernel_state == state && old.status == status {
+            let corrected =
+                old.direction != direction || old.direction_unknown.unwrap_or(false) != unknown;
+            if old.kernel_state == state && old.status == status && !corrected {
+                if old.direction_unknown.is_none()
+                    || (old.socket_key.is_none() && socket_key.is_some())
+                {
+                    sqlx::query("UPDATE connection SET direction_unknown=?, socket_key=coalesce(socket_key, ?) WHERE id=?")
+                        .bind(unknown).bind(socket_key).bind(old.id).execute(&mut *db).await?;
+                }
                 if flow.destroy {
                     // The kernel may keep TIME_WAIT for minutes. Expiring that
                     // entry must not extend the observed duration of a TCP session.
@@ -67,21 +127,32 @@ impl Writer {
                 }
                 return Ok(());
             }
-            sqlx::query("UPDATE connection SET revision=?,flow=?,kernel_state=?,status=?,outcome=?,expires=? WHERE id=?")
-                .bind(self.advance(now)).bind((!flow.destroy).then_some(key)).bind(state)
-                .bind(status).bind(outcome).bind(expires).bind(old.id).execute(db).await?;
+            let revision = self.advance(now);
+            if corrected {
+                sqlx::query("UPDATE retention SET direction_revision=?")
+                    .bind(revision)
+                    .execute(&mut *db)
+                    .await?;
+            }
+            sqlx::query("UPDATE connection SET revision=?,flow=?,kernel_state=?,status=?,outcome=?,expires=?,
+                direction=?,direction_unknown=?,socket_key=coalesce(socket_key,?),
+                source=?,source_port=?,destination=?,destination_port=? WHERE id=?")
+                .bind(revision).bind((!flow.destroy).then_some(key)).bind(state)
+                .bind(status).bind(outcome).bind(expires).bind(direction).bind(unknown).bind(socket_key)
+                .bind(src.ip().to_string()).bind(src.port()).bind(dst.ip().to_string()).bind(dst.port())
+                .bind(old.id).execute(db).await?;
         } else if !flow.destroy {
             let (status, outcome) = flow.classify(None, false);
-            let src = flow.original.source;
-            let dst = flow.original.destination;
-            let snat = (flow.reply.destination != src).then_some(flow.reply.destination);
-            let dnat = (flow.reply.source != dst).then_some(flow.reply.source);
+            let snat =
+                (flow.reply.destination != flow.original.source).then_some(flow.reply.destination);
+            let dnat =
+                (flow.reply.source != flow.original.destination).then_some(flow.reply.source);
             sqlx::query(
                 "INSERT INTO connection
                 (id,revision,flow,source,source_port,destination,destination_port,translated_source,
                  translated_source_port,translated_destination,translated_destination_port,
-                 direction,protocol,status,kernel_state,outcome,expires)
-                VALUES (?1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                 direction,protocol,status,kernel_state,outcome,expires,direction_unknown,socket_key)
+                VALUES (?1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
             )
             .bind(self.advance(now))
             .bind(key)
@@ -99,6 +170,8 @@ impl Writer {
             .bind(state)
             .bind(outcome)
             .bind(expires)
+            .bind(unknown)
+            .bind(socket_key)
             .execute(db)
             .await?;
         }
@@ -186,6 +259,7 @@ mod tests {
         let source = "10.5.0.64:41567".parse().unwrap();
         let destination = "10.5.0.59:60000".parse().unwrap();
         Flow {
+            socket: None,
             kernel_id: id,
             zone: 0,
             original: Tuple {
@@ -298,6 +372,132 @@ mod tests {
         f.original.destination = "198.51.100.255:6622".parse().unwrap();
         f.reply.source = f.original.destination;
         assert_eq!(interfaces.direction(&f), None);
+    }
+
+    fn relay(id: u32, evidence: Option<(&str, Option<&'static str>)>) -> Flow {
+        let mut f = flow(id, Some(3));
+        f.original = Tuple {
+            source: "198.51.100.5:443".parse().unwrap(),
+            destination: "192.0.2.10:60174".parse().unwrap(),
+        };
+        f.reply = Tuple {
+            source: f.original.destination,
+            destination: f.original.source,
+        };
+        f.socket = evidence.map(|(key, direction)| {
+            Box::new(crate::connections::sockets::Socket {
+                key: key.into(),
+                direction,
+            })
+        });
+        f
+    }
+
+    #[tokio::test]
+    async fn midstream_relay_corrects_endpoints_and_filters_without_changing_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(&dir.path().join("history")).await.unwrap();
+        let mut writer = Writer::default();
+        let now = chrono::Utc::now().timestamp_micros();
+        writer
+            .apply(&db, &[Event::Observed(relay(1, None), "inbound", now)])
+            .await
+            .unwrap();
+        let page = query::read(&db, recent()).await.unwrap();
+        assert!(page.rows[0].direction_unknown);
+        assert_eq!(page.rows[0].direction, "inbound"); // legacy wire orientation
+        assert_eq!(page.rows[0].status, "established");
+        let inbound = ReadNetworkConnections {
+            direction: "inbound".into(),
+            ..recent()
+        };
+        assert!(
+            query::read(&db, inbound.clone())
+                .await
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+        // A live row from before the upgrade is also reconsidered on the first dump.
+        sqlx::query("UPDATE connection SET direction_unknown=NULL")
+            .execute(&db)
+            .await
+            .unwrap();
+        let evidence = relay(1, Some(("socket-a", Some("outbound"))));
+        writer
+            .apply(&db, &[Event::Observed(evidence, "inbound", now + 1)])
+            .await
+            .unwrap();
+        let changed = query::read(
+            &db,
+            ReadNetworkConnections {
+                after: Some(page.revision),
+                ..inbound
+            },
+        )
+        .await
+        .unwrap();
+        assert!(changed.reset && changed.rows.is_empty());
+        let outbound = ReadNetworkConnections {
+            direction: "outbound".into(),
+            search: "443".into(),
+            ..recent()
+        };
+        let page = query::read(&db, outbound.clone()).await.unwrap();
+        assert_eq!(page.rows.len(), 1);
+        let row = &page.rows[0];
+        assert_eq!(row.id, now);
+        assert_eq!(row.source, "192.0.2.10");
+        assert_eq!((row.source_port, row.destination_port), (60174, 443));
+        assert_eq!(row.destination, "198.51.100.5");
+        assert!(row.translated_source.is_none() && row.translated_destination.is_none());
+        assert!(!row.direction_unknown);
+        assert_eq!(row.status, "established");
+        let mut end = relay(1, None);
+        end.destroy = true;
+        writer
+            .apply(&db, &[Event::Observed(end, "inbound", now + 2)])
+            .await
+            .unwrap();
+        let page = query::read(&db, outbound).await.unwrap();
+        assert_eq!(page.rows[0].status, "closed");
+        assert_eq!(page.rows[0].source_port, 60174);
+    }
+
+    #[tokio::test]
+    async fn handshake_survives_reversed_pickup_only_for_the_same_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(&dir.path().join("history")).await.unwrap();
+        let mut writer = Writer::default();
+        let now = chrono::Utc::now().timestamp_micros();
+        let outgoing = |state| {
+            let mut f = relay(1, None);
+            f.tcp = Some(state);
+            f.assured = state == 3;
+            std::mem::swap(&mut f.original, &mut f.reply);
+            f
+        };
+        let mut connected = outgoing(3);
+        connected.socket = relay(1, Some(("socket-a", Some("inbound")))).socket;
+        writer
+            .apply(
+                &db,
+                &[
+                    Event::Observed(outgoing(1), "outbound", now),
+                    Event::Observed(connected, "outbound", now + 1),
+                    Event::Observed(relay(2, Some(("socket-a", None))), "inbound", now + 2),
+                    Event::Observed(relay(3, Some(("socket-b", None))), "inbound", now + 3),
+                ],
+            )
+            .await
+            .unwrap();
+        let page = query::read(&db, recent()).await.unwrap();
+        assert!(page.rows[0].direction_unknown);
+        for row in &page.rows[1..] {
+            assert!(!row.direction_unknown);
+            assert_eq!(row.direction, "outbound");
+            assert_eq!(row.destination_port, 443);
+        }
     }
 
     #[tokio::test]

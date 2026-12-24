@@ -11,6 +11,7 @@ pub(super) struct Tuple {
 
 #[derive(Debug)]
 pub(super) struct Flow {
+    pub socket: Option<Box<super::sockets::Socket>>,
     pub kernel_id: u32,
     pub zone: u16,
     pub original: Tuple,
@@ -95,6 +96,13 @@ impl Interfaces {
 }
 
 impl Flow {
+    // For translated connections the NAT mapping already identifies the
+    // service or egress endpoint, even without a docker-proxy listener.
+    pub fn translated(&self) -> bool {
+        self.original.source != self.reply.destination
+            || self.original.destination != self.reply.source
+    }
+
     pub fn key(&self) -> String {
         format!(
             "{}/{}/{}/{}/{}",
